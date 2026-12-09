@@ -1,7 +1,13 @@
 [project]
 name = "bluesky-0mq-proxy2"
 version = "0.0.1"
-dependencies = ["pyzmq"]
+requires-python = ">=3.13"
+dependencies = [
+    "pyzmq",
+]
+
+[project.scripts]
+bluesky-0mq-proxy2 = "bluesky_0mq_proxy2.proxy:main"
 
 [build-system]
 requires = ["hatchling"]

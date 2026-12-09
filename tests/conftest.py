@@ -110,6 +110,21 @@ def make_producer(addrs):
         producer.close(linger=0)
 
 
+class Runner(threading.Thread):
+    """Run ``target`` in a thread, keeping the exception it raises, if any."""
+
+    def __init__(self, target, *args):
+        super().__init__(target=self._run, args=(target, *args), daemon=True)
+        self.exception = None
+        self.start()
+
+    def _run(self, target, *args):
+        try:
+            target(*args)
+        except BaseException as exc:
+            self.exception = exc
+
+
 def wait_for_consumers(producer, consumers=None, timeout=10):
     """Flush repeatedly until Consumers are subscribed and confirming."""
     deadline = time.monotonic() + timeout

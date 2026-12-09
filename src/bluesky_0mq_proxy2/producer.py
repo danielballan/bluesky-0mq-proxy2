@@ -16,11 +16,16 @@ from .serialization import safe_json_dump
 logger = logging.getLogger("bluesky_0mq_proxy2")
 
 
+class BlockedError(TimeoutError):
+    """The Producer was blocked for longer than its ``block_timeout``."""
+
+
 class Producer:
     """Send documents to the Proxy, and track which Consumers have received them.
 
     Subscribe an instance to the RunEngine. Sending blocks when the Proxy's
-    queues are full, which applies backpressure to the RunEngine.
+    queues are full, which applies backpressure to the RunEngine. While it is
+    blocked, the RunEngine cannot pause or stop; ``block_timeout`` bounds this.
 
     Parameters
     ----------
@@ -34,7 +39,8 @@ class Producer:
         never connected. (Optional consumers should use Tiled's WebSockets.)
     context : dict, optional
         Added to every document envelope, for example a username or access
-        tags. Must not use the keys ``"name"`` or ``"doc"``.
+        tags. Must not use the keys ``"name"`` or ``"doc"``. Every Consumer
+        sees it, so it is no place for a secret.
     checkpoint_interval : float, optional
         Minimum seconds between periodic checkpoints. Checkpoints are sent
         only along with documents, and always after a ``stop`` document.
@@ -43,6 +49,11 @@ class Producer:
     warn_after : float, optional
         Log a warning every ``warn_after`` seconds while sending or `flush`
         is blocked. Both still block until they succeed (or time out).
+    block_timeout : float, optional
+        Seconds a send may block on backpressure before raising
+        `BlockedError`. By default, block indefinitely. With the RunEngine's
+        default of not ignoring callback exceptions, raising fails the run
+        instead of hanging it.
 
     Examples
     --------
@@ -65,6 +76,7 @@ class Producer:
         checkpoint_interval=1.0,
         hwm=1000,
         warn_after=5.0,
+        block_timeout=None,
     ):
         if isinstance(consumers, str):
             raise TypeError("consumers must be an iterable of names, not a str")
@@ -74,25 +86,37 @@ class Producer:
         self.context = dict(context or {})
         if {"name", "doc"} & self.context.keys():
             raise ValueError('context must not use the keys "name" or "doc"')
+        if block_timeout is not None and block_timeout <= 0:
+            raise ValueError("block_timeout must be positive or None")
         self.checkpoint_interval = checkpoint_interval
         self.warn_after = warn_after
+        self.block_timeout = block_timeout
         self.uuid = str(uuid.uuid4())
-        self._counter = 0
+
+        # The counters and per-Consumer state below are guarded by _condition,
+        # which is notified on every confirmation.
+        self._condition = threading.Condition()
+        self._counter = 0  # Checkpoints sent
         self._documents_sent = 0
         self._sent = {}  # checkpoint counter -> monotonic time sent
         # Consumer name -> last confirmed counter (0: none yet)
         self._confirmed = dict.fromkeys(self.consumers, 0)
         self._warned_unknown = set()
         self._last_checkpoint = time.monotonic()
+        # Serializes use of the PUSH socket.
         self._push_lock = threading.Lock()
-        self._condition = threading.Condition()
         self._stopping = threading.Event()
 
         self._ctx = zmq.Context()
         try:
             self._push = self._ctx.socket(zmq.PUSH)
             self._push.set_hwm(hwm)
-            self._push.sndtimeo = int(warn_after * 1000)
+            # Each attempt to send is short, so that a blocked send notices
+            # close() and block_timeout promptly.
+            timeouts = [1.0, warn_after]
+            if block_timeout is not None:
+                timeouts.append(block_timeout)
+            self._push.sndtimeo = int(min(timeouts) * 1000)
             self._push.connect(push_address)
             self._ack = self._ctx.socket(zmq.PULL)
             self._ack.bind(ack_address)
@@ -105,31 +129,30 @@ class Producer:
         self._thread.start()
 
     def __call__(self, name, doc):
-        """Send a document. Blocks while the Proxy's queues are full."""
+        """Send a document. Blocks while the Proxy's queues are full.
+
+        Raises
+        ------
+        BlockedError
+            If blocked for longer than ``block_timeout``.
+        RuntimeError
+            If `close` is called while blocked.
+        """
         envelope = {"name": name, "doc": doc, **self.context}
         with self._push_lock:
             self._send_locked([b"document", safe_json_dump(envelope)])
-            self._documents_sent += 1
-        # Checkpoint at the end of each run too, so lags() covers its last
-        # documents even if they came faster than checkpoint_interval.
-        due = time.monotonic() - self._last_checkpoint >= self.checkpoint_interval
-        if due or name == "stop":
-            self.checkpoint()
+            with self._condition:
+                self._documents_sent += 1
+            # Checkpoint at the end of each run too, so lags() covers its last
+            # documents even if they came faster than checkpoint_interval.
+            due = time.monotonic() - self._last_checkpoint >= self.checkpoint_interval
+            if due or name == "stop":
+                self._checkpoint_locked()
 
     def checkpoint(self):
-        """Send a checkpoint and return its counter."""
+        """Send a checkpoint and return its counter. Blocks like `__call__`."""
         with self._push_lock:
-            self._counter += 1
-            counter = self._counter
-            payload = json.dumps({"uuid": self.uuid, "counter": counter}).encode()
-            with self._condition:
-                self._sent[counter] = time.monotonic()
-                # Bound memory if a Consumer never confirms again.
-                if len(self._sent) > 10_000:
-                    del self._sent[next(iter(self._sent))]
-            self._last_checkpoint = time.monotonic()
-            self._send_locked([b"checkpoint", payload])
-        return counter
+            return self._checkpoint_locked()
 
     def flush(self, timeout=None, consumers=None):
         """Block until Consumers have received everything sent so far.
@@ -203,7 +226,11 @@ class Producer:
             return result
 
     def close(self, linger=5.0):
-        """Stop, allowing ``linger`` seconds to send documents still queued."""
+        """Stop, allowing ``linger`` seconds to send documents still queued.
+
+        A send blocked by backpressure gives up, raising `RuntimeError` in
+        the thread sending, rather than delaying this.
+        """
         if self._stopping.is_set():
             return
         self._stopping.set()
@@ -213,21 +240,45 @@ class Producer:
         self._ack.close(linger=0)
         self._ctx.term()
 
+    def _checkpoint_locked(self):
+        with self._condition:
+            self._counter += 1
+            counter = self._counter
+            self._sent[counter] = time.monotonic()
+            # Bound memory if a Consumer never confirms again.
+            if len(self._sent) > 10_000:
+                del self._sent[next(iter(self._sent))]
+            self._last_checkpoint = time.monotonic()
+        payload = json.dumps({"uuid": self.uuid, "counter": counter}).encode()
+        self._send_locked([b"checkpoint", payload])
+        return counter
+
     def _send_locked(self, frames):
-        # Block until sent, as backpressure requires, but say so periodically.
-        waited = 0.0
+        # Block until sent, as backpressure requires, but say so periodically,
+        # and give up on close() or after block_timeout.
+        start = time.monotonic()
+        next_warning = self.warn_after
         while True:
+            if self._stopping.is_set():
+                raise RuntimeError("Producer closed while sending")
             try:
                 self._push.send_multipart(frames)
                 return
             except zmq.Again:
-                waited += self.warn_after
+                pass
+            elapsed = time.monotonic() - start
+            if self.block_timeout is not None and elapsed >= self.block_timeout:
+                raise BlockedError(
+                    f"Blocked sending to the Proxy for {elapsed:.0f}s; lags={self.lags()}"
+                )
+            if elapsed >= next_warning:
                 logger.warning(
                     "Blocked sending to the Proxy for %.0fs. Is the Proxy running? "
                     "Are all Consumers keeping up? lags=%s",
-                    waited,
+                    elapsed,
                     self.lags(),
                 )
+                next_warning += self.warn_after
 
     def _receive_confirmations(self):
         while not self._stopping.is_set():

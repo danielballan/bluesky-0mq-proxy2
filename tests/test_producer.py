@@ -8,11 +8,11 @@ import urllib.request
 
 import numpy as np
 import pytest
-from conftest import wait_for_consumers
+from conftest import Runner, wait_for_consumers
 from prometheus_client.parser import text_string_to_metric_families
 
 from bluesky_0mq_proxy2.metrics import MetricsServer
-from bluesky_0mq_proxy2.producer import Producer
+from bluesky_0mq_proxy2.producer import BlockedError, Producer
 
 
 def run(producer, n_events):
@@ -33,6 +33,35 @@ def test_invalid_consumers(addrs, consumers, error):
 def test_context_must_not_shadow_envelope(addrs):
     with pytest.raises(ValueError):
         Producer(addrs.pull, addrs.ack, ["a"], context={"name": "x"})
+
+
+def test_block_timeout_must_be_positive(addrs):
+    with pytest.raises(ValueError):
+        Producer(addrs.pull, addrs.ack, ["a"], block_timeout=0)
+
+
+@pytest.mark.parametrize(
+    "escape, kwargs, error",
+    [("block_timeout", {"block_timeout": 1}, BlockedError), ("close", {}, RuntimeError)],
+    ids=["block_timeout", "close"],
+)
+def test_blocked_send_can_be_escaped(escape, kwargs, error, start_proxy, spawn_consumer, make_producer):
+    start_proxy(hwm=10)
+    a, _ = spawn_consumer("a")
+    producer = make_producer(["a"], hwm=10, **kwargs)
+    wait_for_consumers(producer)
+    a.send_signal(signal.SIGSTOP)
+    start = time.monotonic()
+    sender = Runner(run, producer, 20_000)
+    if escape == "close":
+        sender.join(1)
+        assert sender.is_alive()
+        producer.close(linger=0)
+    sender.join(5)
+    assert not sender.is_alive()
+    assert time.monotonic() - start < 5
+    assert isinstance(sender.exception, error)
+    a.send_signal(signal.SIGCONT)
 
 
 def test_flush_lags_and_backpressure(start_proxy, spawn_consumer, make_producer):

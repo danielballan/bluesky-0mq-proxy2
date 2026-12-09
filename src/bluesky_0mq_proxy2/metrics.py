@@ -22,8 +22,9 @@ def format_metrics(producer):
     Returns
     -------
     str
-        Each Consumer's lag (see `Producer.lags`) and the numbers of
-        documents and checkpoints sent.
+        Each Consumer's lag (see `Producer.lags`) and documents possibly
+        missed (see `Producer.losses`), and the numbers of documents and
+        checkpoints sent.
     """
     lines = [
         f"# HELP {PREFIX}_consumer_lag_seconds Seconds since the first "
@@ -32,6 +33,15 @@ def format_metrics(producer):
     ]
     for name, lag in sorted(producer.lags().items()):
         lines.append(f'{PREFIX}_consumer_lag_seconds{{consumer="{_escape(name)}"}} {lag}')
+    lines += [
+        f"# HELP {PREFIX}_consumer_documents_lost_total Documents the Consumer "
+        "may have missed, which are not replayed.",
+        f"# TYPE {PREFIX}_consumer_documents_lost_total counter",
+    ]
+    for name, lost in sorted(producer.losses().items()):
+        lines.append(
+            f'{PREFIX}_consumer_documents_lost_total{{consumer="{_escape(name)}"}} {lost}'
+        )
     lines += [
         f"# HELP {PREFIX}_documents_sent_total Documents sent to the Proxy.",
         f"# TYPE {PREFIX}_documents_sent_total counter",

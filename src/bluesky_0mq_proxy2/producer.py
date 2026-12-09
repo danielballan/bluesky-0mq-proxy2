@@ -15,9 +15,33 @@ from .serialization import safe_json_dump
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
 
+# Bound on the checkpoints remembered for lags() and loss accounting while a
+# Consumer is not confirming.
+MAX_CHECKPOINTS_KEPT = 100_000
+# Seconds between checkpoints sent to find Consumers not yet subscribed.
+HANDSHAKE_INTERVAL = 0.2
+
 
 class BlockedError(TimeoutError):
     """The Producer was blocked for longer than its ``block_timeout``."""
+
+
+class DataLossError(RuntimeError):
+    """A Consumer missed documents, which are not replayed.
+
+    Attributes
+    ----------
+    losses : dict
+        Consumer name -> documents it may have missed since `Producer.flush`
+        last reported on it.
+    """
+
+    def __init__(self, losses):
+        self.losses = losses
+        details = ", ".join(f"{name!r} up to {n}" for name, n in sorted(losses.items()))
+        super().__init__(
+            f"Consumers may have missed documents since the previous flush: {details}"
+        )
 
 
 class Producer:
@@ -26,6 +50,11 @@ class Producer:
     Subscribe an instance to the RunEngine. Sending blocks when the Proxy's
     queues are full, which applies backpressure to the RunEngine. While it is
     blocked, the RunEngine cannot pause or stop; ``block_timeout`` bounds this.
+
+    Every Consumer is required. Documents are not sent until each one has
+    confirmed a checkpoint (see `wait_for_consumers`), and a Consumer that
+    restarts, or otherwise misses documents, is reported by `flush` and
+    `losses`, since the documents are not replayed.
 
     Parameters
     ----------
@@ -50,10 +79,10 @@ class Producer:
         Log a warning every ``warn_after`` seconds while sending or `flush`
         is blocked. Both still block until they succeed (or time out).
     block_timeout : float, optional
-        Seconds a send may block on backpressure before raising
-        `BlockedError`. By default, block indefinitely. With the RunEngine's
-        default of not ignoring callback exceptions, raising fails the run
-        instead of hanging it.
+        Seconds a send may block, on backpressure or waiting for Consumers,
+        before raising `BlockedError`. By default, block indefinitely. With
+        the RunEngine's default of not ignoring callback exceptions, raising
+        fails the run instead of hanging it.
 
     Examples
     --------
@@ -65,6 +94,8 @@ class Producer:
     >>> producer.flush(timeout=10)  # wait until Consumers have everything
     >>> producer.lags()
     {'tiled-writer': 0.0}
+    >>> producer.losses()
+    {'tiled-writer': 0}
     """
 
     def __init__(
@@ -97,13 +128,25 @@ class Producer:
         # which is notified on every confirmation.
         self._condition = threading.Condition()
         self._counter = 0  # Checkpoints sent
-        self._documents_sent = 0
-        self._sent = {}  # checkpoint counter -> monotonic time sent
+        self._seq = 0  # Documents sent
+        self._sent = {}  # Checkpoint counter -> (monotonic time sent, seq)
         # Consumer name -> last confirmed counter (0: none yet)
         self._confirmed = dict.fromkeys(self.consumers, 0)
+        # Consumer name -> instance id of the process confirming (None: none yet)
+        self._instance = dict.fromkeys(self.consumers)
+        self._instances_seen = {name: set() for name in self.consumers}
+        # Consumer name -> `lost` last reported by its current instance
+        self._instance_lost = dict.fromkeys(self.consumers, 0)
+        # Consumer name -> documents it may have missed: in total, and since
+        # flush() last reported on it
+        self._lost = dict.fromkeys(self.consumers, 0)
+        self._lost_unreported = dict.fromkeys(self.consumers, 0)
+        self._connected = False  # Every Consumer has confirmed a checkpoint
         self._warned_unknown = set()
+        self._warned_duplicate = set()
         self._last_checkpoint = time.monotonic()
-        # Serializes use of the PUSH socket.
+        # Serializes use of the PUSH socket, which also keeps seq in step with
+        # the order messages are sent in.
         self._push_lock = threading.Lock()
         self._stopping = threading.Event()
 
@@ -129,7 +172,10 @@ class Producer:
         self._thread.start()
 
     def __call__(self, name, doc):
-        """Send a document. Blocks while the Proxy's queues are full.
+        """Send a document.
+
+        Blocks while the Proxy's queues are full and, before the first
+        document, until every Consumer has confirmed a checkpoint.
 
         Raises
         ------
@@ -139,15 +185,39 @@ class Producer:
             If `close` is called while blocked.
         """
         envelope = {"name": name, "doc": doc, **self.context}
+        payload = safe_json_dump(envelope)
         with self._push_lock:
-            self._send_locked([b"document", safe_json_dump(envelope)])
+            self._wait_for_consumers_locked(self.block_timeout)
             with self._condition:
-                self._documents_sent += 1
+                self._seq += 1
+                seq = self._seq
+            self._send_locked([b"document", self._header(seq), payload])
             # Checkpoint at the end of each run too, so lags() covers its last
             # documents even if they came faster than checkpoint_interval.
             due = time.monotonic() - self._last_checkpoint >= self.checkpoint_interval
             if due or name == "stop":
                 self._checkpoint_locked()
+
+    def wait_for_consumers(self, timeout=None):
+        """Block until every Consumer has confirmed a checkpoint.
+
+        The first document waits for this anyway, since a Consumer that has
+        not subscribed yet would miss it. Calling it beforehand fails early
+        (or not at all) rather than blocking the RunEngine.
+
+        Parameters
+        ----------
+        timeout : float, optional
+            Seconds to wait. By default, wait forever, logging a warning
+            every ``warn_after`` seconds.
+
+        Raises
+        ------
+        BlockedError
+            If the Consumers did not all confirm within ``timeout``.
+        """
+        with self._push_lock:
+            self._wait_for_consumers_locked(timeout)
 
     def checkpoint(self):
         """Send a checkpoint and return its counter. Blocks like `__call__`."""
@@ -171,6 +241,10 @@ class Producer:
         ------
         TimeoutError
             If the Consumers did not all confirm within ``timeout``.
+        DataLossError
+            If any of the Consumers may have missed documents since this
+            method last reported on it. They have received everything sent
+            since, and the next call succeeds; the missed documents are gone.
         ValueError
             If ``consumers`` names a Consumer not given to the Producer.
         """
@@ -192,11 +266,16 @@ class Producer:
                     next_warning += self.warn_after
                 wake = next_warning if timeout is None else min(next_warning, timeout)
                 self._condition.wait(wake - elapsed)
+            losses = {n: self._lost_unreported[n] for n in names if self._lost_unreported[n]}
+            for name in losses:
+                self._lost_unreported[name] = 0
+        if losses:
+            raise DataLossError(losses)
 
     @property
     def documents_sent(self):
         """Number of documents sent to the Proxy."""
-        return self._documents_sent
+        return self._seq
 
     @property
     def checkpoints_sent(self):
@@ -221,9 +300,23 @@ class Producer:
                     result[name] = 0.0
                 else:
                     # Fall back to the oldest kept if that one was pruned.
-                    sent = self._sent.get(confirmed + 1, next(iter(self._sent.values())))
+                    sent, _ = self._sent.get(confirmed + 1) or next(iter(self._sent.values()))
                     result[name] = now - sent
             return result
+
+    def losses(self):
+        """Return how many documents each Consumer may have missed, in total.
+
+        Returns
+        -------
+        dict
+            Consumer name -> documents sent while it was not receiving (an
+            upper bound, since a Consumer that restarts may have received
+            some documents after the checkpoint it last confirmed) plus
+            documents it reported skipped, in all since the Producer started.
+        """
+        with self._condition:
+            return dict(self._lost)
 
     def close(self, linger=5.0):
         """Stop, allowing ``linger`` seconds to send documents still queued.
@@ -240,18 +333,68 @@ class Producer:
         self._ack.close(linger=0)
         self._ctx.term()
 
+    def _header(self, seq):
+        return json.dumps({"uuid": self.uuid, "seq": seq}).encode()
+
+    def _wait_for_consumers_locked(self, timeout):
+        if self._connected:
+            return
+        start = time.monotonic()
+        next_warning = self.warn_after
+        while True:
+            with self._condition:
+                missing = sorted(n for n, c in self._confirmed.items() if c == 0)
+                if not missing:
+                    self._connected = True
+                    return
+            elapsed = time.monotonic() - start
+            if timeout is not None and elapsed >= timeout:
+                raise BlockedError(
+                    f"Consumers have not connected after {elapsed:.0f}s: {missing}"
+                )
+            if elapsed >= next_warning:
+                logger.warning(
+                    "Waited %.0fs for Consumers to connect: %s", elapsed, missing
+                )
+                next_warning += self.warn_after
+            # A checkpoint reaches only the Consumers subscribed by then, so
+            # keep sending them.
+            self._checkpoint_locked()
+            with self._condition:
+                self._condition.wait_for(
+                    lambda: all(self._confirmed.values()), HANDSHAKE_INTERVAL
+                )
+
     def _checkpoint_locked(self):
         with self._condition:
             self._counter += 1
             counter = self._counter
-            self._sent[counter] = time.monotonic()
-            # Bound memory if a Consumer never confirms again.
-            if len(self._sent) > 10_000:
-                del self._sent[next(iter(self._sent))]
+            seq = self._seq
+            self._sent[counter] = (time.monotonic(), seq)
+            self._prune_sent_locked()
             self._last_checkpoint = time.monotonic()
-        payload = json.dumps({"uuid": self.uuid, "counter": counter}).encode()
-        self._send_locked([b"checkpoint", payload])
+        payload = json.dumps({"counter": counter}).encode()
+        self._send_locked([b"checkpoint", self._header(seq), payload])
         return counter
+
+    def _prune_sent_locked(self):
+        # Keep the checkpoint each Consumer last confirmed, whose seq loss
+        # accounting needs, and everything after it.
+        floor = min(self._confirmed.values())
+        while self._sent:
+            oldest = next(iter(self._sent))
+            if oldest >= floor and len(self._sent) <= MAX_CHECKPOINTS_KEPT:
+                break
+            del self._sent[oldest]
+
+    def _seq_at_locked(self, counter):
+        """Return the number of documents sent before checkpoint ``counter``."""
+        if counter == 0:
+            return 0
+        if counter in self._sent:
+            return self._sent[counter][1]
+        # Pruned. The oldest kept was sent later, so this underestimates loss.
+        return next(iter(self._sent.values()))[1]
 
     def _send_locked(self, frames):
         # Block until sent, as backpressure requires, but say so periodically,
@@ -282,25 +425,68 @@ class Producer:
 
     def _receive_confirmations(self):
         while not self._stopping.is_set():
-            if not self._ack.poll(100):
-                continue
-            frames = self._ack.recv_multipart()
-            try:
-                kind, payload, name = frames
-                checkpoint = json.loads(payload)
-                name = name.decode()
-                if kind != b"checkpoint":
-                    raise ValueError(f"unknown kind {kind!r}")
-            except Exception:
-                logger.warning("Ignoring malformed confirmation %r", frames)
-                continue
-            if checkpoint.get("uuid") != self.uuid:
-                continue  # From before this Producer started.
-            if name not in self.consumers:
-                if name not in self._warned_unknown:
-                    self._warned_unknown.add(name)
-                    logger.warning("Ignoring confirmations from unknown Consumer %r", name)
-                continue
-            with self._condition:
-                self._confirmed[name] = max(self._confirmed[name], checkpoint["counter"])
-                self._condition.notify_all()
+            if self._ack.poll(100):
+                self._handle_confirmation(self._ack.recv_multipart())
+
+    def _handle_confirmation(self, frames):
+        try:
+            kind, payload = frames
+            if kind != b"checkpoint":
+                raise ValueError(f"unknown kind {kind!r}")
+            ack = json.loads(payload)
+            name = ack["consumer"]
+            instance = ack["instance"]
+            counter = int(ack["counter"])
+            before = int(ack["before"])
+            lost = int(ack["lost"])
+        except (ValueError, KeyError, TypeError):
+            logger.warning("Ignoring malformed confirmation %r", frames)
+            return
+        if ack.get("uuid") != self.uuid:
+            return  # From before this Producer started.
+        if name not in self.consumers:
+            if name not in self._warned_unknown:
+                self._warned_unknown.add(name)
+                logger.warning("Ignoring confirmations from unknown Consumer %r", name)
+            return
+        with self._condition:
+            if counter > self._counter:
+                logger.warning("Ignoring confirmation of unsent checkpoint %d", counter)
+                return
+            self._record_locked(name, instance, counter, before, lost)
+            self._condition.notify_all()
+
+    def _record_locked(self, name, instance, counter, before, lost):
+        if instance != self._instance[name]:
+            previous = self._instance[name]
+            if instance in self._instances_seen[name] and name not in self._warned_duplicate:
+                self._warned_duplicate.add(name)
+                logger.warning(
+                    "Confirmations for Consumer %r alternate between two "
+                    "instances. Are two Consumers using that name?",
+                    name,
+                )
+            self._instances_seen[name].add(instance)
+            self._instance[name] = instance
+            self._instance_lost[name] = 0
+            # Documents sent after the checkpoint the previous instance last
+            # confirmed, and before this instance received anything, may have
+            # reached neither.
+            missed = before - self._seq_at_locked(self._confirmed[name])
+            if missed > 0:
+                what = "restarted" if previous is not None else "connected late"
+                self._record_loss_locked(
+                    name, missed, f"Consumer {name!r} {what} and may have missed {missed} documents"
+                )
+        skipped = lost - self._instance_lost[name]
+        if skipped > 0:
+            self._instance_lost[name] = lost
+            self._record_loss_locked(
+                name, skipped, f"Consumer {name!r} reports {skipped} documents skipped"
+            )
+        self._confirmed[name] = max(self._confirmed[name], counter)
+
+    def _record_loss_locked(self, name, count, description):
+        self._lost[name] += count
+        self._lost_unreported[name] += count
+        logger.error("%s. They are not replayed. losses=%s", description, dict(self._lost))

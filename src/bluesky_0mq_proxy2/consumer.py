@@ -1,19 +1,32 @@
 """A Consumer that receives documents from the Proxy and confirms checkpoints.
 
-Messages from the Producer, via the Proxy, have two frames, a kind and a JSON
-payload:
+Messages from the Producer, via the Proxy, have three frames: a kind, a JSON
+header and a JSON payload.
 
-- ``[b"document", {"name": ..., "doc": ..., <context>}]``
-- ``[b"checkpoint", {"uuid": ..., "counter": ...}]``
+- ``[b"document", header, {"name": ..., "doc": ..., <context>}]``
+- ``[b"checkpoint", header, {"counter": ...}]``
 
-The Consumer confirms a checkpoint by sending the payload back to the Producer
-unchanged, with its name: ``[b"checkpoint", <payload>, <name>]``.
+The header is ``{"uuid": ..., "seq": ...}``: an id unique to the Producer
+process, and the number of documents it has sent so far, counting this one
+if it is a document. A gap in ``seq`` means documents were lost in transit.
+
+The Consumer confirms a checkpoint by sending ``[b"checkpoint", payload]`` to
+the Producer, where the payload is JSON with:
+
+- ``uuid`` and ``counter``: echoed from the checkpoint
+- ``consumer``: this Consumer's name
+- ``instance``: an id unique to this Consumer process, so that the Producer
+  can tell a restarted Consumer from one that kept running
+- ``before``: how many documents the Producer had sent before this instance
+  received anything from it
+- ``lost``: how many documents this instance has seen skipped since then
 """
 
 import argparse
 import json
 import logging
 import signal
+import uuid
 
 import zmq
 
@@ -31,9 +44,14 @@ class Consumer:
         Address of the Producer's PULL socket, for checkpoint confirmations.
     name : str
         Name sent with each confirmation, so the Producer can tell Consumers
-        apart.
+        apart. Each running Consumer needs its own name.
     hwm : int, optional
         High-water mark of the SUB socket, in messages.
+
+    Attributes
+    ----------
+    instance : str
+        Id of this Consumer process, sent with each confirmation.
 
     Examples
     --------
@@ -45,6 +63,14 @@ class Consumer:
         self.sub_address = sub_address
         self.ack_address = ack_address
         self.name = name
+        self.instance = str(uuid.uuid4())
+        # Per Producer (by uuid): the last seq received, how many documents it
+        # had sent before the first message received here, and how many have
+        # been skipped since.
+        self._producer = None
+        self._last_seq = 0
+        self._before = 0
+        self._lost = 0
         self._ctx = zmq.Context()
         self._sub = self._ctx.socket(zmq.SUB)
         self._sub.set_hwm(hwm)
@@ -56,6 +82,11 @@ class Consumer:
     def run(self, callback):
         """Pass each document envelope to ``callback`` until interrupted.
 
+        A checkpoint is confirmed once ``callback`` has returned for every
+        document before it, so the Producer takes a confirmation to mean that
+        those documents have been processed. A ``callback`` that only queues
+        the document for another thread confirms more than has happened.
+
         Parameters
         ----------
         callback : callable
@@ -63,18 +94,28 @@ class Consumer:
             and any context from the Producer.
         """
         logger.info(
-            "Consumer %r started: sub=%s ack=%s",
+            "Consumer %r started: sub=%s ack=%s instance=%s",
             self.name,
             self.sub_address,
             self.ack_address,
+            self.instance,
         )
         try:
             while True:
-                kind, payload = self._sub.recv_multipart()
+                frames = self._sub.recv_multipart()
+                try:
+                    kind, header, payload = frames
+                    header = json.loads(header)
+                    producer, seq = header["uuid"], int(header["seq"])
+                except (ValueError, KeyError, TypeError):
+                    logger.warning("Ignoring malformed message %r", frames[:2])
+                    continue
                 if kind == b"document":
+                    self._track(producer, seq, is_document=True)
                     callback(json.loads(payload))
                 elif kind == b"checkpoint":
-                    self._confirm(payload)
+                    self._track(producer, seq, is_document=False)
+                    self._confirm(producer, payload)
                 else:
                     logger.warning("Ignoring message of unknown kind %r", kind)
         except KeyboardInterrupt:
@@ -83,15 +124,58 @@ class Consumer:
             self._ctx.destroy(linger=0)
             logger.info("Consumer %r stopped", self.name)
 
-    def _confirm(self, payload):
+    def _track(self, producer, seq, is_document):
+        """Count documents skipped, by ``seq``, per Producer."""
+        if producer != self._producer:
+            # The first message from this Producer, which may have restarted.
+            self._producer = producer
+            self._last_seq = seq
+            self._before = seq - 1 if is_document else seq
+            self._lost = 0
+            if self._before:
+                logger.error(
+                    "Producer %s had sent %d documents before this Consumer "
+                    "received anything from it",
+                    producer,
+                    self._before,
+                )
+            return
+        # A document's seq is one more than the previous message's; a
+        # checkpoint repeats it.
+        gap = seq - self._last_seq - (1 if is_document else 0)
+        if gap > 0:
+            self._lost += gap
+            logger.error(
+                "Missed %d documents from Producer %s (seq %d to %d)",
+                gap,
+                producer,
+                self._last_seq + 1,
+                self._last_seq + gap,
+            )
+        self._last_seq = max(self._last_seq, seq)
+
+    def _confirm(self, producer, payload):
+        try:
+            counter = json.loads(payload)["counter"]
+        except (ValueError, KeyError, TypeError):
+            logger.warning("Ignoring malformed checkpoint %r", payload)
+            return
+        ack = {
+            "uuid": producer,
+            "counter": counter,
+            "consumer": self.name,
+            "instance": self.instance,
+            "before": self._before,
+            "lost": self._lost,
+        }
         # Never block: a Consumer stuck here would stall the Proxy (NODROP)
         # and so the Producer. A dropped confirmation only shows up as lag.
         try:
             self._ack.send_multipart(
-                [b"checkpoint", payload, self.name.encode()], flags=zmq.NOBLOCK
+                [b"checkpoint", json.dumps(ack).encode()], flags=zmq.NOBLOCK
             )
         except zmq.Again:
-            logger.warning("Could not confirm checkpoint %s to Producer", payload)
+            logger.warning("Could not confirm checkpoint %s to Producer", counter)
 
 
 def print_envelope(envelope):

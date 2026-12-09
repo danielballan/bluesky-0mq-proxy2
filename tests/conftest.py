@@ -4,7 +4,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -85,12 +84,15 @@ def spawn():
 
 @pytest.fixture
 def spawn_consumer(spawn, addrs, tmp_path):
-    """Run a demo Consumer printing to a file. Returns (process, output path)."""
+    """Run a demo Consumer printing to a file. Returns (process, output path).
+
+    Output is appended, so a restarted Consumer continues the same file.
+    """
 
     def spawn_consumer(name):
         path = tmp_path / f"{name}.out"
         args = ["--sub", addrs.pub, "--ack", addrs.ack, "--name", name]
-        with open(path, "w") as stdout:
+        with open(path, "a") as stdout:
             return spawn("consumer", *args, stdout=stdout), path
 
     return spawn_consumer
@@ -123,15 +125,3 @@ class Runner(threading.Thread):
             target(*args)
         except BaseException as exc:
             self.exception = exc
-
-
-def wait_for_consumers(producer, consumers=None, timeout=10):
-    """Flush repeatedly until Consumers are subscribed and confirming."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            producer.flush(timeout=0.2, consumers=consumers)
-            return
-        except TimeoutError:
-            if time.monotonic() > deadline:
-                raise

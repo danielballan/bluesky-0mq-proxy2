@@ -13,7 +13,9 @@ bluesky-0mq-proxy2-consumer = "bluesky_0mq_proxy2.consumer:main"
 
 [dependency-groups]
 dev = [
+    "bluesky>=1.16.0",
     "numpy",
+    "ophyd>=1.11.2",
     "pytest",
     "pytest-timeout",
 ]

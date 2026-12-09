@@ -8,6 +8,7 @@ dependencies = [
 
 [project.scripts]
 bluesky-0mq-proxy2 = "bluesky_0mq_proxy2.proxy:main"
+bluesky-0mq-proxy2-consumer = "bluesky_0mq_proxy2.consumer:main"
 
 [build-system]
 requires = ["hatchling"]

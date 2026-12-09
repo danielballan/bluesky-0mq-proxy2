@@ -97,7 +97,7 @@ collection (e.g., Prometheus).
 
 ## Synchronization
 
-A method on the Publisher can send a CHECKPOINT message via its PUSH socket
+A method on the Producer can send a CHECKPOINT message via its PUSH socket
 and block until it receives an echo via its PULL socket from all or from
 select Consumers.
 

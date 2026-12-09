@@ -1,0 +1,8 @@
+[project]
+name = "bluesky-0mq-proxy2"
+version = "0.0.1"
+dependencies = ["pyzmq"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

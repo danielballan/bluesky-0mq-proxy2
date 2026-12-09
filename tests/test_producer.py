@@ -174,15 +174,8 @@ def test_restarted_consumer_is_reported(start_proxy, spawn_consumer, make_produc
 
     # b restarts. flush() does not pretend it has everything.
     b, _ = spawn_consumer("b")
-    deadline = time.monotonic() + 10
     with pytest.raises(DataLossError, match="'b' up to 5") as info:
-        while True:  # Checkpoints are dropped until b has subscribed.
-            try:
-                producer.flush(timeout=0.5)
-            except TimeoutError:
-                assert time.monotonic() < deadline
-            else:
-                break
+        producer.flush(timeout=10)
     assert info.value.losses == {"b": 5}
     assert "Consumer 'b' restarted and may have missed 5 documents" in caplog.text
     assert producer.losses() == {"a": 0, "b": 5}
@@ -195,6 +188,22 @@ def test_restarted_consumer_is_reported(start_proxy, spawn_consumer, make_produc
     b.send_signal(signal.SIGTERM)
     assert b.wait(10) == 0
     assert len(b_output.read_text().splitlines()) == 5 + 5  # Runs 1 and 3
+
+
+def test_lags_update_while_idle(start_proxy, spawn_consumer, make_producer):
+    start_proxy()
+    a, _ = spawn_consumer("a")
+    producer = make_producer(["a"], checkpoint_interval=0.2)
+    producer.wait_for_consumers(timeout=10)
+    time.sleep(0.5)
+    assert producer.lags() == {"a": 0.0}
+    # No documents are sent, yet a stalled Consumer shows up as lagging.
+    a.send_signal(signal.SIGSTOP)
+    time.sleep(1)
+    assert producer.lags()["a"] > 0.5
+    a.send_signal(signal.SIGCONT)
+    producer.flush(timeout=5)
+    assert producer.lags() == {"a": 0.0}
 
 
 def test_producer_does_not_import_http_server():
@@ -229,6 +238,7 @@ def test_metrics_endpoint(start_proxy, spawn_consumer, make_producer):
     assert samples[("bluesky_0mq_proxy2_consumer_documents_lost_total", "a")] == 0
     assert samples[("bluesky_0mq_proxy2_consumer_documents_lost_total", weird)] == 0
     assert samples[("bluesky_0mq_proxy2_documents_sent_total", None)] == 4
+    assert samples[("bluesky_0mq_proxy2_bytes_sent_total", None)] > 0
     assert (
         samples[("bluesky_0mq_proxy2_checkpoints_sent_total", None)]
         == producer.checkpoints_sent

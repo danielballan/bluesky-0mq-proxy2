@@ -71,8 +71,9 @@ class Producer:
         tags. Must not use the keys ``"name"`` or ``"doc"``. Every Consumer
         sees it, so it is no place for a secret.
     checkpoint_interval : float, optional
-        Minimum seconds between periodic checkpoints. Checkpoints are sent
-        only along with documents, and always after a ``stop`` document.
+        Seconds between periodic checkpoints, sent along with documents and
+        also while idle, so that `lags` stays current between runs. A
+        checkpoint is always sent after a ``stop`` document.
     hwm : int, optional
         High-water mark of the PUSH socket, in messages.
     warn_after : float, optional
@@ -129,6 +130,7 @@ class Producer:
         self._condition = threading.Condition()
         self._counter = 0  # Checkpoints sent
         self._seq = 0  # Documents sent
+        self._bytes_sent = 0
         self._sent = {}  # Checkpoint counter -> (monotonic time sent, seq)
         # Consumer name -> last confirmed counter (0: none yet)
         self._confirmed = dict.fromkeys(self.consumers, 0)
@@ -191,6 +193,7 @@ class Producer:
             with self._condition:
                 self._seq += 1
                 seq = self._seq
+                self._bytes_sent += len(payload)
             self._send_locked([b"document", self._header(seq), payload])
             # Checkpoint at the end of each run too, so lags() covers its last
             # documents even if they came faster than checkpoint_interval.
@@ -276,6 +279,11 @@ class Producer:
     def documents_sent(self):
         """Number of documents sent to the Proxy."""
         return self._seq
+
+    @property
+    def bytes_sent(self):
+        """Bytes of serialized documents sent to the Proxy."""
+        return self._bytes_sent
 
     @property
     def checkpoints_sent(self):
@@ -365,7 +373,7 @@ class Producer:
                     lambda: all(self._confirmed.values()), HANDSHAKE_INTERVAL
                 )
 
-    def _checkpoint_locked(self):
+    def _checkpoint_locked(self, block=True):
         with self._condition:
             self._counter += 1
             counter = self._counter
@@ -374,7 +382,14 @@ class Producer:
             self._prune_sent_locked()
             self._last_checkpoint = time.monotonic()
         payload = json.dumps({"counter": counter}).encode()
-        self._send_locked([b"checkpoint", self._header(seq), payload])
+        frames = [b"checkpoint", self._header(seq), payload]
+        if block:
+            self._send_locked(frames)
+        else:
+            try:
+                self._push.send_multipart(frames, flags=zmq.NOBLOCK)
+            except zmq.Again:
+                pass  # The queue is full, so the Producer is hardly idle.
         return counter
 
     def _prune_sent_locked(self):
@@ -427,6 +442,19 @@ class Producer:
         while not self._stopping.is_set():
             if self._ack.poll(100):
                 self._handle_confirmation(self._ack.recv_multipart())
+            self._maybe_checkpoint_idle()
+
+    def _maybe_checkpoint_idle(self):
+        # Keep lags() current while no documents are flowing. A send in
+        # progress has the lock and checkpoints by itself.
+        if time.monotonic() - self._last_checkpoint < self.checkpoint_interval:
+            return
+        if not self._push_lock.acquire(blocking=False):
+            return
+        try:
+            self._checkpoint_locked(block=False)
+        finally:
+            self._push_lock.release()
 
     def _handle_confirmation(self, frames):
         try:

@@ -23,8 +23,8 @@ def format_metrics(producer):
     -------
     str
         Each Consumer's lag (see `Producer.lags`) and documents possibly
-        missed (see `Producer.losses`), and the numbers of documents and
-        checkpoints sent.
+        missed (see `Producer.losses`), and the numbers of documents, bytes
+        and checkpoints sent.
     """
     lines = [
         f"# HELP {PREFIX}_consumer_lag_seconds Seconds since the first "
@@ -46,6 +46,9 @@ def format_metrics(producer):
         f"# HELP {PREFIX}_documents_sent_total Documents sent to the Proxy.",
         f"# TYPE {PREFIX}_documents_sent_total counter",
         f"{PREFIX}_documents_sent_total {producer.documents_sent}",
+        f"# HELP {PREFIX}_bytes_sent_total Bytes of serialized documents sent to the Proxy.",
+        f"# TYPE {PREFIX}_bytes_sent_total counter",
+        f"{PREFIX}_bytes_sent_total {producer.bytes_sent}",
         f"# HELP {PREFIX}_checkpoints_sent_total Checkpoints sent to the Proxy.",
         f"# TYPE {PREFIX}_checkpoints_sent_total counter",
         f"{PREFIX}_checkpoints_sent_total {producer.checkpoints_sent}",

@@ -80,13 +80,13 @@ The Consumer sends:
   - Connects a SUB socket to receive messages from the Proxy
   - Connects a PUSH socket to send delivery confirmation from Consumers
 
-## Backpressure
+### Backpressure
 
 The Proxy's PUB socket is configured with NODROP, so that when a Consumer's
 queue is full, PUB blocks, the Proxy stops reading from PULL, and ultimately
 the Producer's PUSH socket blocks.
 
-## Observability
+### Observability
 
 The Proxy does not expose its queue size (a limitation of 0MQ). But
 the Producer can periodically send CHECKPOINT messages and measure the
@@ -95,13 +95,13 @@ endpoint on a tiny HTTP server on the Producer, visible to the RunEngine
 control process (e.g., RE manager, blueapi) and to central metrics
 collection (e.g., Prometheus).
 
-## Synchronization
+### Synchronization
 
 A method on the Producer can send a CHECKPOINT message via its PUSH socket
 and block until it receives an echo via its PULL socket from all or from
 select Consumers.
 
-## Transport
+### Transport
 
 For minimum latency, IPC transport should be used between the Producer and the
 Proxy. That is, the Producer and the Proxy should run in the same host (or k8s

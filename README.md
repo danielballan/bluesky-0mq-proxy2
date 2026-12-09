@@ -133,3 +133,28 @@ encryption and authentication) is an option.
 
 If this prototype proves useful and matures, it may be merged into the bluesky
 repository and become a recommended successor to the old `bluesky-0mq-proxy`.
+
+## Demo
+
+Start the Proxy and a Consumer, each in its own terminal:
+
+```sh
+uv run bluesky-0mq-proxy2
+uv run bluesky-0mq-proxy2-consumer
+```
+
+Then run `count([det], 5)` with simulated hardware:
+
+```sh
+uv run python examples/demo.py
+```
+
+The Consumer prints the documents. The demo waits until the Consumer has
+received them all, then prints the Producer's Prometheus metrics. Stop the
+Proxy and the Consumer with Ctrl+C.
+
+Run the tests with:
+
+```sh
+uv run pytest
+```

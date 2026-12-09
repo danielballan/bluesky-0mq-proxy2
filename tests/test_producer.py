@@ -1,11 +1,17 @@
 import signal
+import subprocess
+import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 
 import numpy as np
 import pytest
 from conftest import wait_for_consumers
+from prometheus_client.parser import text_string_to_metric_families
 
+from bluesky_0mq_proxy2.metrics import MetricsServer
 from bluesky_0mq_proxy2.producer import Producer
 
 
@@ -90,6 +96,46 @@ def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_produce
         producer.flush(timeout=1.2)
     assert "flush has waited" in caplog.text
     assert caplog.text.count("unknown Consumer 'intruder'") == 1
+
+
+def test_producer_does_not_import_http_server():
+    code = "import sys, bluesky_0mq_proxy2.producer; print('http.server' in sys.modules)"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.stdout.strip() == "False"
+
+
+def test_metrics_endpoint(start_proxy, spawn_consumer, make_producer):
+    weird = 'we"ird\\name'  # Exercises label escaping. Never connects.
+    start_proxy()
+    spawn_consumer("a")
+    producer = make_producer(["a", weird])
+    server = MetricsServer(producer)
+    wait_for_consumers(producer, consumers=["a"])
+    run(producer, 2)
+    producer.flush(timeout=5, consumers=["a"])
+
+    url = f"http://127.0.0.1:{server.port}"
+    with urllib.request.urlopen(f"{url}/metrics") as response:
+        assert response.headers["Content-Type"].startswith("text/plain; version=0.0.4")
+        text = response.read().decode()
+    samples = {
+        (s.name, s.labels.get("consumer")): s.value
+        for family in text_string_to_metric_families(text)
+        for s in family.samples
+    }
+    assert samples[("bluesky_0mq_proxy2_consumer_lag_seconds", "a")] == 0.0
+    assert samples[("bluesky_0mq_proxy2_consumer_lag_seconds", weird)] > 0
+    assert samples[("bluesky_0mq_proxy2_documents_sent_total", None)] == 4
+    assert (
+        samples[("bluesky_0mq_proxy2_checkpoints_sent_total", None)]
+        == producer.checkpoints_sent
+    )
+
+    with pytest.raises(urllib.error.HTTPError, match="404"):
+        urllib.request.urlopen(f"{url}/")
+    server.close()
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen(f"{url}/metrics", timeout=2)
 
 
 def test_warns_while_blocked_without_proxy(start_proxy, make_producer, caplog):

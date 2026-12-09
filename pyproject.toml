@@ -16,6 +16,7 @@ dev = [
     "bluesky>=1.16.0",
     "numpy",
     "ophyd>=1.11.2",
+    "prometheus-client>=0.26.0",
     "pytest",
     "pytest-timeout",
 ]

@@ -78,6 +78,7 @@ class Producer:
         self.warn_after = warn_after
         self.uuid = str(uuid.uuid4())
         self._counter = 0
+        self._documents_sent = 0
         self._sent = {}  # checkpoint counter -> monotonic time sent
         # Consumer name -> last confirmed counter (0: none yet)
         self._confirmed = dict.fromkeys(self.consumers, 0)
@@ -106,7 +107,9 @@ class Producer:
     def __call__(self, name, doc):
         """Send a document. Blocks while the Proxy's queues are full."""
         envelope = {"name": name, "doc": doc, **self.context}
-        self._send([b"document", safe_json_dump(envelope)])
+        with self._push_lock:
+            self._send_locked([b"document", safe_json_dump(envelope)])
+            self._documents_sent += 1
         # Checkpoint at the end of each run too, so lags() covers its last
         # documents even if they came faster than checkpoint_interval.
         due = time.monotonic() - self._last_checkpoint >= self.checkpoint_interval
@@ -167,6 +170,16 @@ class Producer:
                 wake = next_warning if timeout is None else min(next_warning, timeout)
                 self._condition.wait(wake - elapsed)
 
+    @property
+    def documents_sent(self):
+        """Number of documents sent to the Proxy."""
+        return self._documents_sent
+
+    @property
+    def checkpoints_sent(self):
+        """Number of checkpoints sent to the Proxy."""
+        return self._counter
+
     def lags(self):
         """Return approximately how far behind each Consumer is.
 
@@ -191,16 +204,14 @@ class Producer:
 
     def close(self, linger=5.0):
         """Stop, allowing ``linger`` seconds to send documents still queued."""
+        if self._stopping.is_set():
+            return
         self._stopping.set()
         self._thread.join()
         with self._push_lock:
             self._push.close(linger=int(linger * 1000))
         self._ack.close(linger=0)
         self._ctx.term()
-
-    def _send(self, frames):
-        with self._push_lock:
-            self._send_locked(frames)
 
     def _send_locked(self, frames):
         # Block until sent, as backpressure requires, but say so periodically.

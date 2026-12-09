@@ -1,6 +1,8 @@
 import json
 import signal
+from types import SimpleNamespace
 
+import pytest
 import zmq
 
 PRODUCER = "producer-1"
@@ -27,28 +29,35 @@ def receive_ack(ack, timeout=5000):
     return json.loads(payload)
 
 
-def subscribe(push, ack):
-    """Send checkpoints until the Consumer confirms one. Returns the ack."""
-    # Checkpoints are dropped until the Consumer has subscribed.
-    for counter in range(1, 51):
-        checkpoint(push, 0, counter)
-        if ack.poll(200):
-            return receive_ack(ack)
-    raise AssertionError("Consumer never confirmed")
+@pytest.fixture
+def wired(start_proxy, spawn_consumer, ctx, addrs):
+    """A Proxy, a Consumer named printer, and sockets standing in for a Producer.
 
-
-def test_prints_documents_and_confirms_checkpoints(start_proxy, spawn_consumer, ctx, addrs):
+    Returns a namespace with the Consumer ``process`` and ``output`` path, the
+    ``push`` and ``ack`` sockets, and the Consumer's ``first`` confirmation.
+    """
     start_proxy()
-    consumer, output = spawn_consumer("printer")
+    process, output = spawn_consumer("printer")
     ack = ctx.socket(zmq.PULL)
     ack.bind(addrs.ack)
     push = ctx.socket(zmq.PUSH)
     push.connect(addrs.pull)
-    first = subscribe(push, ack)
-    assert first["consumer"] == "printer"
-    assert first["uuid"] == PRODUCER
-    assert first["before"] == 0
-    assert first["lost"] == 0
+    # Checkpoints are dropped until the Consumer has subscribed.
+    for counter in range(1, 51):
+        checkpoint(push, 0, counter)
+        if ack.poll(200):
+            break
+    else:
+        raise AssertionError("Consumer never confirmed")
+    first = receive_ack(ack)
+    return SimpleNamespace(process=process, output=output, push=push, ack=ack, first=first)
+
+
+def test_prints_documents_and_confirms_checkpoints(wired):
+    assert wired.first["consumer"] == "printer"
+    assert wired.first["uuid"] == PRODUCER
+    assert wired.first["before"] == 0
+    assert wired.first["lost"] == 0
 
     docs = [
         ("start", {"uid": "s1", "plan_name": "count"}),
@@ -56,33 +65,26 @@ def test_prints_documents_and_confirms_checkpoints(start_proxy, spawn_consumer, 
         ("stop", {"run_start": "s1", "exit_status": "success"}),
     ]
     for seq, (name, doc) in enumerate(docs, start=1):
-        document(push, seq, name, doc)
-    push.send_multipart([b"bogus", header(3), b"{}"])  # Logged and skipped.
-    push.send_multipart([b"document", b"{}"])  # Malformed: logged and skipped.
-    checkpoint(push, 3, 99)
+        document(wired.push, seq, name, doc)
+    wired.push.send_multipart([b"bogus", header(3), b"{}"])  # Logged and skipped.
+    wired.push.send_multipart([b"document", b"{}"])  # Malformed: logged and skipped.
+    checkpoint(wired.push, 3, 99)
 
     # Confirmed after the documents before it, which are therefore printed.
-    confirmation = receive_ack(ack)
+    confirmation = receive_ack(wired.ack)
     assert confirmation["counter"] == 99
-    assert confirmation["instance"] == first["instance"]
+    assert confirmation["instance"] == wired.first["instance"]
     assert confirmation["lost"] == 0
 
-    consumer.send_signal(signal.SIGTERM)
-    assert consumer.wait(10) == 0
-    assert output.read_text().splitlines() == [
+    wired.process.send_signal(signal.SIGTERM)
+    assert wired.process.wait(10) == 0
+    assert wired.output.read_text().splitlines() == [
         f"{name}: {json.dumps(doc)}" for name, doc in docs
     ]
 
 
-def test_reports_skipped_documents(start_proxy, spawn_consumer, ctx, addrs):
-    start_proxy()
-    consumer, output = spawn_consumer("printer")
-    ack = ctx.socket(zmq.PULL)
-    ack.bind(addrs.ack)
-    push = ctx.socket(zmq.PUSH)
-    push.connect(addrs.pull)
-    subscribe(push, ack)
-
+def test_reports_skipped_documents(wired):
+    push, ack = wired.push, wired.ack
     document(push, 1, "start", {})
     document(push, 4, "event", {})  # Documents 2 and 3 never arrive.
     checkpoint(push, 4, 1)
@@ -101,6 +103,6 @@ def test_reports_skipped_documents(start_proxy, spawn_consumer, ctx, addrs):
     assert confirmation["before"] == 10
     assert confirmation["lost"] == 0
 
-    consumer.send_signal(signal.SIGTERM)
-    assert consumer.wait(10) == 0
-    assert len(output.read_text().splitlines()) == 3
+    wired.process.send_signal(signal.SIGTERM)
+    assert wired.process.wait(10) == 0
+    assert len(wired.output.read_text().splitlines()) == 3

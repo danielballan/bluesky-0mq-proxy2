@@ -23,59 +23,31 @@ def run(producer, n_events):
 
 
 @pytest.mark.parametrize(
-    "consumers, error", [([], ValueError), ("a", TypeError)], ids=["empty", "str"]
+    "kwargs, error",
+    [
+        ({"consumers": []}, ValueError),
+        ({"consumers": "a"}, TypeError),
+        ({"context": {"name": "x"}}, ValueError),
+        ({"block_timeout": 0}, ValueError),
+    ],
+    ids=["no-consumers", "consumers-str", "context-shadows-envelope", "block_timeout-zero"],
 )
-def test_invalid_consumers(addrs, consumers, error):
+def test_invalid_arguments(addrs, kwargs, error):
+    kwargs = {"consumers": ["a"], **kwargs}
     with pytest.raises(error):
-        Producer(addrs.pull, addrs.ack, consumers)
+        Producer(addrs.pull, addrs.ack, **kwargs)
 
 
-def test_context_must_not_shadow_envelope(addrs):
-    with pytest.raises(ValueError):
-        Producer(addrs.pull, addrs.ack, ["a"], context={"name": "x"})
-
-
-def test_block_timeout_must_be_positive(addrs):
-    with pytest.raises(ValueError):
-        Producer(addrs.pull, addrs.ack, ["a"], block_timeout=0)
-
-
-@pytest.mark.parametrize(
-    "escape, kwargs, error",
-    [("block_timeout", {"block_timeout": 1}, BlockedError), ("close", {}, RuntimeError)],
-    ids=["block_timeout", "close"],
-)
-def test_blocked_send_can_be_escaped(escape, kwargs, error, start_proxy, spawn_consumer, make_producer):
-    start_proxy(hwm=10)
-    a, _ = spawn_consumer("a")
-    producer = make_producer(["a"], hwm=10, **kwargs)
-    producer.wait_for_consumers(timeout=10)
-    a.send_signal(signal.SIGSTOP)
-    start = time.monotonic()
-    sender = Runner(run, producer, 20_000)
-    if escape == "close":
-        sender.join(1)
-        assert sender.is_alive()
-        producer.close(linger=0)
-    sender.join(5)
-    assert not sender.is_alive()
-    assert time.monotonic() - start < 5
-    assert isinstance(sender.exception, error)
-    a.send_signal(signal.SIGCONT)
-
-
-def test_flush_lags_and_backpressure(start_proxy, spawn_consumer, make_producer):
-    start_proxy()
-    consumers = {name: spawn_consumer(name) for name in ("a", "b")}
-    producer = make_producer(["a", "b"], context={"username": "dallan"}, checkpoint_interval=0.1)
-    producer.wait_for_consumers(timeout=10)
+def test_flush_lags_and_backpressure(pipeline):
+    p = pipeline(["a", "b"], context={"username": "dallan"}, checkpoint_interval=0.1)
+    producer = p.producer
 
     run(producer, 3)
     producer.flush(timeout=5)
     assert producer.lags() == {"a": 0.0, "b": 0.0}
 
     # Stall b. The stop document sends a checkpoint, so lags() sees it.
-    b, _ = consumers["b"]
+    b, _ = p.consumers["b"]
     b.send_signal(signal.SIGSTOP)
     run(producer, 3)
     time.sleep(1)
@@ -99,7 +71,7 @@ def test_flush_lags_and_backpressure(start_proxy, spawn_consumer, make_producer)
     assert producer.losses() == {"a": 0, "b": 0}
 
     # Nothing lost: 3 runs of (start, events, stop).
-    for proc, output in consumers.values():
+    for proc, output in p.consumers.values():
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(10) == 0
         lines = output.read_text().splitlines()
@@ -156,11 +128,10 @@ def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_produce
     assert caplog.text.count("unknown Consumer 'intruder'") == 1
 
 
-def test_restarted_consumer_is_reported(start_proxy, spawn_consumer, make_producer, caplog):
-    start_proxy()
-    spawn_consumer("a")
-    b, b_output = spawn_consumer("b")
-    producer = make_producer(["a", "b"], checkpoint_interval=0.1)
+def test_restarted_consumer_is_reported(pipeline, spawn_consumer, caplog):
+    p = pipeline(["a", "b"], checkpoint_interval=0.1)
+    producer = p.producer
+    b, b_output = p.consumers["b"]
     run(producer, 3)
     producer.flush(timeout=10)
 
@@ -190,20 +161,40 @@ def test_restarted_consumer_is_reported(start_proxy, spawn_consumer, make_produc
     assert len(b_output.read_text().splitlines()) == 5 + 5  # Runs 1 and 3
 
 
-def test_lags_update_while_idle(start_proxy, spawn_consumer, make_producer):
-    start_proxy()
-    a, _ = spawn_consumer("a")
-    producer = make_producer(["a"], checkpoint_interval=0.2)
-    producer.wait_for_consumers(timeout=10)
+def test_lags_update_while_idle(pipeline):
+    p = pipeline(["a"], checkpoint_interval=0.2)
+    a, _ = p.consumers["a"]
     time.sleep(0.5)
-    assert producer.lags() == {"a": 0.0}
+    assert p.producer.lags() == {"a": 0.0}
     # No documents are sent, yet a stalled Consumer shows up as lagging.
     a.send_signal(signal.SIGSTOP)
     time.sleep(1)
-    assert producer.lags()["a"] > 0.5
+    assert p.producer.lags()["a"] > 0.5
     a.send_signal(signal.SIGCONT)
-    producer.flush(timeout=5)
-    assert producer.lags() == {"a": 0.0}
+    p.producer.flush(timeout=5)
+    assert p.producer.lags() == {"a": 0.0}
+
+
+@pytest.mark.parametrize(
+    "escape, kwargs, error",
+    [("block_timeout", {"block_timeout": 1}, BlockedError), ("close", {}, RuntimeError)],
+    ids=["block_timeout", "close"],
+)
+def test_blocked_send_can_be_escaped(escape, kwargs, error, pipeline):
+    p = pipeline(["a"], proxy_kwargs={"hwm": 10}, hwm=10, **kwargs)
+    a, _ = p.consumers["a"]
+    a.send_signal(signal.SIGSTOP)
+    start = time.monotonic()
+    sender = Runner(run, p.producer, 20_000)
+    if escape == "close":
+        sender.join(1)
+        assert sender.is_alive()
+        p.producer.close(linger=0)
+    sender.join(5)
+    assert not sender.is_alive()
+    assert time.monotonic() - start < 5
+    assert isinstance(sender.exception, error)
+    a.send_signal(signal.SIGCONT)
 
 
 def test_producer_does_not_import_http_server():
@@ -212,14 +203,12 @@ def test_producer_does_not_import_http_server():
     assert result.stdout.strip() == "False"
 
 
-def test_metrics_endpoint(start_proxy, spawn_consumer, make_producer):
+def test_metrics_endpoint(pipeline):
     weird = 'we"ird\\name'  # Exercises label escaping.
-    start_proxy()
-    spawn_consumer("a")
-    weird_consumer, _ = spawn_consumer(weird)
-    producer = make_producer(["a", weird])
+    p = pipeline(["a", weird])
+    producer = p.producer
     server = MetricsServer(producer)
-    producer.wait_for_consumers(timeout=10)
+    weird_consumer, _ = p.consumers[weird]
     weird_consumer.send_signal(signal.SIGSTOP)  # Lags from here on.
     run(producer, 2)
     producer.flush(timeout=5, consumers=["a"])

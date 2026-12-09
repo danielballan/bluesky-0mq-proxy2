@@ -112,6 +112,24 @@ def make_producer(addrs):
         producer.close(linger=0)
 
 
+@pytest.fixture
+def pipeline(start_proxy, spawn_consumer, make_producer):
+    """Start a Proxy, Consumers, and a Producer that has heard from them all.
+
+    Returns a namespace with ``producer`` and ``consumers``, a dict of
+    name -> (process, output path).
+    """
+
+    def pipeline(names, proxy_kwargs=None, **producer_kwargs):
+        start_proxy(**(proxy_kwargs or {}))
+        consumers = {name: spawn_consumer(name) for name in names}
+        producer = make_producer(list(names), **producer_kwargs)
+        producer.wait_for_consumers(timeout=10)
+        return SimpleNamespace(producer=producer, consumers=consumers)
+
+    return pipeline
+
+
 class Runner(threading.Thread):
     """Run ``target`` in a thread, keeping the exception it raises, if any."""
 

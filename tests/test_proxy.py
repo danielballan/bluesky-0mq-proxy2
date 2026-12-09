@@ -73,7 +73,22 @@ def test_stop_from_another_thread(stalled, start_proxy, ctx, addrs):
     proxy.stop()  # Harmless once stopped.
 
 
-def sigterm_then_receive(spawn, ctx, addrs, sub_hwm):
+@pytest.mark.parametrize(
+    "sub_hwm",
+    [
+        1000,
+        pytest.param(
+            10,
+            marks=pytest.mark.xfail(
+                reason="libzmq drops the message pending at a SUB whose queue is "
+                "full when its connection closes, so a Consumer that is behind "
+                "when the Proxy exits loses one message. Seen with libzmq 4.3.5."
+            ),
+        ),
+    ],
+    ids=["consumer-keeping-up", "consumer-queue-full"],
+)
+def test_sigterm_delivers_queued_messages(spawn, ctx, addrs, sub_hwm):
     proxy = spawn("proxy", "--pull", addrs.pull, "--pub", addrs.pub, "--hwm", "10")
     (sub,), push = connect(ctx, addrs, n_subs=1, hwm=10, sub_hwm=sub_hwm)
     for i in range(15):
@@ -85,19 +100,6 @@ def sigterm_then_receive(spawn, ctx, addrs, sub_hwm):
     while sub.poll(500):
         received.append(sub.recv())
     assert received == [b"%d" % i for i in range(15)]
-
-
-def test_sigterm_delivers_queued_messages(spawn, ctx, addrs):
-    sigterm_then_receive(spawn, ctx, addrs, sub_hwm=1000)
-
-
-@pytest.mark.xfail(
-    reason="libzmq drops the message pending at a SUB whose queue is full "
-    "when its connection closes, so a Consumer that is behind when the Proxy "
-    "exits loses one message. Seen with libzmq 4.3.5."
-)
-def test_sigterm_with_full_consumer_queue(spawn, ctx, addrs):
-    sigterm_then_receive(spawn, ctx, addrs, sub_hwm=10)
 
 
 def test_sigterm_with_stalled_consumer_is_bounded_by_linger(spawn, ctx, addrs):

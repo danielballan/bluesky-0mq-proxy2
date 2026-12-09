@@ -1,6 +1,8 @@
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -13,13 +15,19 @@ from bluesky_0mq_proxy2.proxy import Proxy
 
 
 @pytest.fixture
-def addrs(tmp_path):
-    """IPC addresses: Proxy in (pull), Proxy out (pub), and confirmations (ack)."""
-    return SimpleNamespace(
-        pull=f"ipc://{tmp_path}/pull",
-        pub=f"ipc://{tmp_path}/pub",
-        ack=f"ipc://{tmp_path}/ack",
+def addrs():
+    """IPC addresses: Proxy in (pull), Proxy out (pub), and confirmations (ack).
+
+    Not under pytest's tmp_path: Unix socket paths are limited to about 100
+    bytes (macOS), which its nested directories exceed.
+    """
+    directory = tempfile.mkdtemp(prefix="0mq-")
+    yield SimpleNamespace(
+        pull=f"ipc://{directory}/pull",
+        pub=f"ipc://{directory}/pub",
+        ack=f"ipc://{directory}/ack",
     )
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 @pytest.fixture

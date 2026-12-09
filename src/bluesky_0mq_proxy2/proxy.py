@@ -9,6 +9,10 @@ import zmq
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
 
+# Milliseconds a send to Consumers may block before the Proxy checks for a
+# request to stop.
+SEND_TIMEOUT = 100
+
 
 class Proxy:
     """Forward messages from a Producer to any number of Consumers.
@@ -47,6 +51,7 @@ class Proxy:
         self.linger = linger
         self._ctx = zmq.Context()
         self._control_address = f"inproc://control-{id(self)}"
+        self._pending = None  # Frames received but not yet sent to Consumers
         try:
             self._pull = self._ctx.socket(zmq.PULL)
             self._pull.set_hwm(hwm)
@@ -56,10 +61,10 @@ class Proxy:
             self._pub.set_hwm(hwm)
             # For backpressure, block instead of dropping when a Consumer's queue is full.
             self._pub.setsockopt(zmq.XPUB_NODROP, 1)
+            self._pub.sndtimeo = SEND_TIMEOUT
             self._pub.bind(pub_address)
 
-            # libzmq replies to every control command, so this must be REP.
-            self._control = self._ctx.socket(zmq.REP)
+            self._control = self._ctx.socket(zmq.PULL)
             self._control.bind(self._control_address)
         except BaseException:
             self._ctx.destroy(linger=0)
@@ -79,7 +84,7 @@ class Proxy:
             self.linger,
         )
         try:
-            zmq.proxy_steerable(self._pull, self._pub, None, self._control)
+            self._forward()
         finally:
             self._shutdown()
 
@@ -87,14 +92,44 @@ class Proxy:
         """Ask the running Proxy to shut down.
 
         Returns at once, without waiting for shutdown to finish. Safe to call
-        from a signal handler or from another thread.
+        from a signal handler or from another thread, and while a Consumer
+        is stalled. Does nothing once the Proxy has stopped.
         """
-        # Do not wait for the reply: in a signal handler the proxy cannot run
-        # until we return.
-        sock = self._ctx.socket(zmq.REQ)
+        if self._ctx.closed:
+            return
+        sock = self._ctx.socket(zmq.PUSH)
         sock.connect(self._control_address)
         sock.send(b"TERMINATE")
         sock.close()
+
+    def _forward(self):
+        # Not zmq.proxy_steerable: with NODROP, its send to a stalled
+        # Consumer blocks indefinitely and the control socket goes unread.
+        poller = zmq.Poller()
+        poller.register(self._pull, zmq.POLLIN)
+        poller.register(self._control, zmq.POLLIN)
+        while True:
+            if self._pending is None:
+                events = dict(poller.poll())
+                if self._control in events and self._stop_requested():
+                    return
+                if self._pull in events:
+                    self._pending = self._pull.recv_multipart(copy=False)
+                continue
+            try:
+                self._pub.send_multipart(self._pending, copy=False)
+            except zmq.Again:
+                # A Consumer's queue is full. Keep trying, but notice stop().
+                if self._stop_requested():
+                    return
+            else:
+                self._pending = None
+
+    def _stop_requested(self):
+        while self._control.poll(0):
+            if self._control.recv() == b"TERMINATE":
+                return True
+        return False
 
     def _shutdown(self):
         """Forward what the Producer already sent, then close everything.
@@ -111,13 +146,16 @@ class Proxy:
         forwarded = 0
         timed_out = False
         try:
-            while remaining_ms() and self._pull.poll(0):
+            while remaining_ms() and (self._pending is not None or self._pull.poll(0)):
+                if self._pending is None:
+                    self._pending = self._pull.recv_multipart(copy=False)
                 self._pub.sndtimeo = remaining_ms()
-                self._pub.send_multipart(self._pull.recv_multipart())
+                self._pub.send_multipart(self._pending, copy=False)
+                self._pending = None
                 forwarded += 1
         except zmq.Again:
             timed_out = True
-        if timed_out or self._pull.poll(0):
+        if timed_out or self._pending is not None or self._pull.poll(0):
             logger.warning(
                 "Shutdown timed out after %.1fs; discarding messages not yet "
                 "forwarded (a Consumer may be stalled)",

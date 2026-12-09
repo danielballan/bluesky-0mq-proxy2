@@ -59,11 +59,18 @@ def test_stalled_consumer_blocks_producer(start_proxy, ctx, addrs):
     assert sent > 0
 
 
-def test_stop_from_another_thread(start_proxy):
-    proxy, thread = start_proxy()
+@pytest.mark.parametrize("stalled", [False, True], ids=["idle", "stalled-consumer"])
+def test_stop_from_another_thread(stalled, start_proxy, ctx, addrs):
+    proxy, thread = start_proxy(hwm=10, linger=0.5)
+    if stalled:
+        _, push = connect(ctx, addrs, n_subs=1, hwm=10)
+        fill(push)  # The Proxy is now blocked sending to the SUB, which never reads.
+    start = time.monotonic()
     proxy.stop()
     thread.join(5)
     assert not thread.is_alive()
+    assert time.monotonic() - start < 2
+    proxy.stop()  # Harmless once stopped.
 
 
 def sigterm_then_receive(spawn, ctx, addrs, sub_hwm):

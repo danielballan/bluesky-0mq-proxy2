@@ -53,6 +53,24 @@ something more heavyweight like NATS JetStream or Kafka.
 Crucially, the queue management is handled by 0MQ's C code, fast, battle-tested
 code that we do not need to own.
 
+### Diagram
+
+```mermaid
+flowchart LR
+    subgraph host["RunEngine host (or k8s Pod)"]
+        RE[RunEngine] -- "(name, doc)" --> Producer
+        Producer -- "PUSH → PULL<br/>documents, CHECKPOINT" --> Proxy
+    end
+    Proxy -- "PUB → SUB<br/>(NODROP)" --> C1[Consumer A]
+    Proxy -- "PUB → SUB<br/>(NODROP)" --> C2[Consumer B]
+    C1 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Producer
+    C2 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Producer
+```
+
+Solid arrows carry documents and CHECKPOINT messages; dotted arrows carry
+delivery confirmations. The Proxy binds its PULL and PUB sockets and the
+Producer binds its PULL socket; all other sockets connect.
+
 ### Messages
 
 The Producer sends:

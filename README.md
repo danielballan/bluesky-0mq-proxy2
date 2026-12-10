@@ -95,8 +95,9 @@ The Consumer sends:
 
 Every message from the Producer has three fields: a kind, a header, and a
 payload. The header carries the Producer's UUID4 and `seq`, the number of
-documents the Producer has sent so far. Every Consumer sees the context in the
-envelope, so it is no place for a secret.
+documents the Producer has sent so far. The context sits under its own key in
+the envelope, `{"name": ..., "doc": ..., "context": {...}}`. Every Consumer
+sees it, so it is no place for a secret.
 
 Besides the Producer's UUID and counter and its own name, the Consumer's
 CHECKPOINT message carries:

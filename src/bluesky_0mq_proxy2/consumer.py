@@ -3,7 +3,7 @@
 Messages from the Producer, via the Proxy, have three frames: a kind, a JSON
 header and a JSON payload.
 
-- ``[b"document", header, {"name": ..., "doc": ..., <context>}]``
+- ``[b"document", header, {"name": ..., "doc": ..., "context": {...}}]``
 - ``[b"checkpoint", header, {"counter": ...}]``
 
 The header is ``{"uuid": ..., "seq": ...}``: an id unique to the Producer
@@ -91,7 +91,8 @@ class Consumer:
         ----------
         callback : callable
             Called with each envelope, a dict with keys ``"name"``, ``"doc"``
-            and any context from the Producer.
+            and ``"context"`` (whatever the Producer was given, possibly
+            empty).
         """
         logger.info(
             "Consumer %r started: sub=%s ack=%s instance=%s",

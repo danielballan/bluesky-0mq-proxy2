@@ -13,7 +13,7 @@ def header(seq, producer=PRODUCER):
 
 
 def document(push, seq, name, doc):
-    envelope = {"name": name, "doc": doc, "username": "dallan"}
+    envelope = {"name": name, "doc": doc, "context": {"username": "dallan"}}
     push.send_multipart([b"document", header(seq), json.dumps(envelope).encode()])
 
 

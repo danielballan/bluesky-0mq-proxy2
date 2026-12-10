@@ -67,9 +67,9 @@ class Producer:
         has not confirmed the latest checkpoint is lagging, even if it has
         never connected. (Optional consumers should use Tiled's WebSockets.)
     context : dict, optional
-        Added to every document envelope, for example a username or access
-        tags. Must not use the keys ``"name"`` or ``"doc"``. Every Consumer
-        sees it, so it is no place for a secret.
+        Sent in every document envelope, under ``"context"``, for example a
+        username or access tags. Every Consumer sees it, so it is no place
+        for a secret.
     checkpoint_interval : float, optional
         Seconds between periodic checkpoints, sent along with documents and
         also while idle, so that `lags` stays current between runs. A
@@ -116,8 +116,6 @@ class Producer:
         if not self.consumers:
             raise ValueError("at least one Consumer is required")
         self.context = dict(context or {})
-        if {"name", "doc"} & self.context.keys():
-            raise ValueError('context must not use the keys "name" or "doc"')
         if block_timeout is not None and block_timeout <= 0:
             raise ValueError("block_timeout must be positive or None")
         self.checkpoint_interval = checkpoint_interval
@@ -186,7 +184,7 @@ class Producer:
         RuntimeError
             If `close` is called while blocked.
         """
-        envelope = {"name": name, "doc": doc, **self.context}
+        envelope = {"name": name, "doc": doc, "context": self.context}
         payload = safe_json_dump(envelope)
         with self._push_lock:
             self._wait_for_consumers_locked(self.block_timeout)

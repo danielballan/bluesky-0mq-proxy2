@@ -27,10 +27,9 @@ def run(producer, n_events):
     [
         ({"consumers": []}, ValueError),
         ({"consumers": "a"}, TypeError),
-        ({"context": {"name": "x"}}, ValueError),
         ({"block_timeout": 0}, ValueError),
     ],
-    ids=["no-consumers", "consumers-str", "context-shadows-envelope", "block_timeout-zero"],
+    ids=["no-consumers", "consumers-str", "block_timeout-zero"],
 )
 def test_invalid_arguments(addrs, kwargs, error):
     kwargs = {"consumers": ["a"], **kwargs}

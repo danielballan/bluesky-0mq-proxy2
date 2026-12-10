@@ -12,6 +12,9 @@ logger = logging.getLogger("bluesky_0mq_proxy2")
 # Milliseconds a send to Consumers may block before the Proxy checks for a
 # request to stop.
 SEND_TIMEOUT = 100
+# Under a steady stream of messages, how many to forward between checks for
+# a request to stop.
+STOP_CHECK_INTERVAL = 1000
 
 
 class Proxy:
@@ -108,14 +111,25 @@ class Proxy:
         poller = zmq.Poller()
         poller.register(self._pull, zmq.POLLIN)
         poller.register(self._control, zmq.POLLIN)
+        since_control_check = 0
         while True:
             if self._pending is None:
-                events = dict(poller.poll())
-                if self._control in events and self._stop_requested():
-                    return
-                if self._pull in events:
-                    self._pending = self._pull.recv_multipart(copy=False)
-                continue
+                # Take messages as long as there are any; poll (a system
+                # call) only when there are none. Check for a stop request
+                # at least every STOP_CHECK_INTERVAL messages.
+                try:
+                    self._pending = self._pull.recv_multipart(copy=False, flags=zmq.NOBLOCK)
+                except zmq.Again:
+                    events = dict(poller.poll())
+                    since_control_check = 0
+                    if self._control in events and self._stop_requested():
+                        return
+                    continue
+                since_control_check += 1
+                if since_control_check >= STOP_CHECK_INTERVAL:
+                    since_control_check = 0
+                    if self._stop_requested():
+                        return
             try:
                 self._pub.send_multipart(self._pending, copy=False)
             except zmq.Again:

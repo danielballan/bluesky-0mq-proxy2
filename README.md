@@ -95,9 +95,10 @@ The Consumer sends:
 
 Every message from the Producer has three fields: a kind, a header, and a
 payload. The header carries the Producer's UUID4 and `seq`, the number of
-documents the Producer has sent so far. The context sits under its own key in
-the envelope, `{"name": ..., "doc": ..., "context": {...}}`. Every Consumer
-sees it, so it is no place for a secret.
+documents the Producer has sent so far, and, when a trace is active in the
+Producer, its W3C `traceparent` (see "Tracing" below). The context sits under
+its own key in the envelope, `{"name": ..., "doc": ..., "context": {...}}`.
+Every Consumer sees it, so it is no place for a secret.
 
 Besides the Producer's UUID and counter and its own name, the Consumer's
 CHECKPOINT message carries:
@@ -194,6 +195,37 @@ affected Consumer and how many documents it may have missed. The `flush` after
 that succeeds: the Consumer has everything sent since. Totals since the
 Producer started are available from `losses()` and in the metrics.
 
+### Tracing
+
+The Producer and the Consumer create OpenTelemetry spans through the API,
+which does nothing until the application installs a tracer provider (as
+bluesky and ophyd do). The spans, all named `bluesky_0mq_proxy2.<what>`:
+
+- `flush`, in the Producer, for as long as `flush` waits.
+- `wait_for_consumers`, in the Producer, for as long as the first document
+  waits for the Consumers to connect.
+- `blocked`, in the Producer, for as long as a send is blocked by
+  backpressure, with the lagging Consumers as an attribute. The span starts
+  when the first attempt to send fails, so it is a second or so short.
+- `consume`, in the Consumer, around the callback for each document, with
+  the document name and the Consumer name as attributes.
+
+The Producer injects the context of the span that is active when it sends a document
+into the header, and the Consumer makes its `consume` span a child of it. So
+when the application wraps a plan in a span, every Consumer's work on the
+documents, in another process, shows up in the same trace (blueapi and the
+queue server are the applications in mind; bluesky's own `Bluesky RunEngine
+run` span is not made current, so documents do not attach to it by
+themselves). Documents sent when no span is active are each their own trace, on the
+Consumer side only. The Producer does not open a span per document, which
+would cost on the RunEngine thread; the Consumer does, which sampling in its
+tracer provider can thin out.
+
+The command-line Consumer and the demo install a tracer provider when
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set (`bluesky_0mq_proxy2.tracing.setup_from_env`;
+needs the `otel` extra). `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER` and
+`OTEL_TRACES_SAMPLER_ARG` apply as usual.
+
 ### Transport
 
 For minimum latency, IPC transport should be used between the Producer and the
@@ -232,6 +264,12 @@ To see the startup handshake, run the demo with the Proxy but no Consumer: it bl
 before the first document, warning periodically, and proceeds once the Consumer is
 started. Loss detection needs a Consumer or the Proxy to die while a Producer
 keeps running.
+
+To see the trace, export `OTEL_EXPORTER_OTLP_ENDPOINT` (for instance
+`http://localhost:4318` for a local Jaeger) in the terminals of the Consumer
+and the demo before starting them. The demo's `demo plan` span then has the
+Producer's `flush` and the Consumer's eight `consume` spans under it, next to
+bluesky's and ophyd's own spans.
 
 Run the tests with:
 

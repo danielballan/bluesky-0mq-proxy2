@@ -10,10 +10,12 @@ import time
 import uuid
 
 import zmq
+from opentelemetry import propagate, trace
 
 from .serialization import safe_json_dump
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
+tracer = trace.get_tracer("bluesky_0mq_proxy2")
 
 # Bound on the checkpoints remembered for lags() and loss accounting while a
 # Consumer is not confirming.
@@ -55,6 +57,14 @@ class Producer:
     confirmed a checkpoint (see `wait_for_consumers`), and a Consumer that
     restarts, or otherwise misses documents, is reported by `flush` and
     `losses`, since the documents are not replayed.
+
+    Tracing (OpenTelemetry): each document carries the context of the span
+    active when it was sent, so the Consumer's work on it joins that trace.
+    `flush`, waiting for Consumers to connect, and any time a send is
+    blocked by backpressure are spans, named ``bluesky_0mq_proxy2.flush``,
+    ``bluesky_0mq_proxy2.wait_for_consumers`` and
+    ``bluesky_0mq_proxy2.blocked``. Nothing is exported unless the
+    application configures a tracer provider.
 
     Parameters
     ----------
@@ -252,6 +262,11 @@ class Producer:
         names = self.consumers if consumers is None else frozenset(consumers)
         if unknown := names - self.consumers:
             raise ValueError(f"Unknown Consumers: {sorted(unknown)}")
+        attributes = {"bluesky_0mq_proxy2.consumers": sorted(names)}
+        with tracer.start_as_current_span("bluesky_0mq_proxy2.flush", attributes=attributes):
+            self._flush(names, timeout)
+
+    def _flush(self, names, timeout):
         counter = self.checkpoint()
         start = time.monotonic()
         next_warning = self.warn_after
@@ -340,36 +355,40 @@ class Producer:
         self._ctx.term()
 
     def _header(self, seq):
-        return json.dumps({"uuid": self.uuid, "seq": seq}).encode()
+        header = {"uuid": self.uuid, "seq": seq}
+        propagate.inject(header)  # traceparent, if a span is active
+        return json.dumps(header).encode()
 
     def _wait_for_consumers_locked(self, timeout):
         if self._connected:
             return
-        start = time.monotonic()
-        next_warning = self.warn_after
-        while True:
-            with self._condition:
-                missing = sorted(n for n, c in self._confirmed.items() if c == 0)
-                if not missing:
-                    self._connected = True
-                    return
-            elapsed = time.monotonic() - start
-            if timeout is not None and elapsed >= timeout:
-                raise BlockedError(
-                    f"Consumers have not connected after {elapsed:.0f}s: {missing}"
-                )
-            if elapsed >= next_warning:
-                logger.warning(
-                    "Waited %.0fs for Consumers to connect: %s", elapsed, missing
-                )
-                next_warning += self.warn_after
-            # A checkpoint reaches only the Consumers subscribed by then, so
-            # keep sending them.
-            self._checkpoint_locked()
-            with self._condition:
-                self._condition.wait_for(
-                    lambda: all(self._confirmed.values()), HANDSHAKE_INTERVAL
-                )
+        with tracer.start_as_current_span("bluesky_0mq_proxy2.wait_for_consumers") as span:
+            start = time.monotonic()
+            next_warning = self.warn_after
+            while True:
+                with self._condition:
+                    missing = sorted(n for n, c in self._confirmed.items() if c == 0)
+                    if not missing:
+                        self._connected = True
+                        return
+                span.set_attribute("bluesky_0mq_proxy2.consumers_behind", missing)
+                elapsed = time.monotonic() - start
+                if timeout is not None and elapsed >= timeout:
+                    raise BlockedError(
+                        f"Consumers have not connected after {elapsed:.0f}s: {missing}"
+                    )
+                if elapsed >= next_warning:
+                    logger.warning(
+                        "Waited %.0fs for Consumers to connect: %s", elapsed, missing
+                    )
+                    next_warning += self.warn_after
+                # A checkpoint reaches only the Consumers subscribed by then, so
+                # keep sending them.
+                self._checkpoint_locked()
+                with self._condition:
+                    self._condition.wait_for(
+                        lambda: all(self._confirmed.values()), HANDSHAKE_INTERVAL
+                    )
 
     def _checkpoint_locked(self, block=True):
         with self._condition:
@@ -410,31 +429,47 @@ class Producer:
         return next(iter(self._sent.values()))[1]
 
     def _send_locked(self, frames):
-        # Block until sent, as backpressure requires, but say so periodically,
-        # and give up on close() or after block_timeout.
-        start = time.monotonic()
+        if self._stopping.is_set():
+            raise RuntimeError("Producer closed while sending")
+        try:
+            self._push.send_multipart(frames)
+        except zmq.Again:
+            pass
+        else:
+            return
+        # Blocked. Keep trying, as backpressure requires, but say so
+        # periodically, and give up on close() or after block_timeout. A span
+        # covers the time blocked.
+        with tracer.start_as_current_span("bluesky_0mq_proxy2.blocked") as span:
+            self._retry_send(frames, span, time.monotonic())
+
+    def _retry_send(self, frames, span, start):
         next_warning = self.warn_after
         while True:
+            elapsed = time.monotonic() - start
+            lags = self.lags()
+            span.set_attribute(
+                "bluesky_0mq_proxy2.consumers_behind", sorted(n for n, l in lags.items() if l)
+            )
             if self._stopping.is_set():
                 raise RuntimeError("Producer closed while sending")
-            try:
-                self._push.send_multipart(frames)
-                return
-            except zmq.Again:
-                pass
-            elapsed = time.monotonic() - start
             if self.block_timeout is not None and elapsed >= self.block_timeout:
                 raise BlockedError(
-                    f"Blocked sending to the Proxy for {elapsed:.0f}s; lags={self.lags()}"
+                    f"Blocked sending to the Proxy for {elapsed:.0f}s; lags={lags}"
                 )
             if elapsed >= next_warning:
                 logger.warning(
                     "Blocked sending to the Proxy for %.0fs. Is the Proxy running? "
                     "Are all Consumers keeping up? lags=%s",
                     elapsed,
-                    self.lags(),
+                    lags,
                 )
                 next_warning += self.warn_after
+            try:
+                self._push.send_multipart(frames)
+                return
+            except zmq.Again:
+                pass
 
     def _receive_confirmations(self):
         while not self._stopping.is_set():

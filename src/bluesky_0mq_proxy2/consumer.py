@@ -9,6 +9,9 @@ header and a JSON payload.
 The header is ``{"uuid": ..., "seq": ...}``: an id unique to the Producer
 process, and the number of documents it has sent so far, counting this one
 if it is a document. A gap in ``seq`` means documents were lost in transit.
+When a trace is active in the Producer, the header also carries its W3C
+``traceparent`` (and ``tracestate``), so that the span the Consumer opens
+for the document belongs to that trace.
 
 The Consumer confirms a checkpoint by sending ``[b"checkpoint", payload]`` to
 the Producer, where the payload is JSON with:
@@ -30,8 +33,12 @@ import threading
 import uuid
 
 import zmq
+from opentelemetry import propagate, trace
+
+from .tracing import setup_from_env
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
+tracer = trace.get_tracer("bluesky_0mq_proxy2")
 
 
 class Consumer:
@@ -92,8 +99,10 @@ class Consumer:
         those documents have been processed. A ``callback`` that only queues
         the document for another thread confirms more than has happened.
 
-        Returns once stopped; the sockets are then closed and the Consumer
-        cannot be run again.
+        Each call runs in a span named ``bluesky_0mq_proxy2.consume``,
+        a child of the span that was active in the Producer when the document
+        was sent, if any. Returns once stopped; the sockets are then closed
+        and the Consumer cannot be run again.
 
         Parameters
         ----------
@@ -123,7 +132,7 @@ class Consumer:
                     continue
                 if kind == b"document":
                     self._track(producer, seq, is_document=True)
-                    callback(json.loads(payload))
+                    self._process(callback, header, seq, payload)
                 elif kind == b"checkpoint":
                     self._track(producer, seq, is_document=False)
                     self._confirm(producer, payload)
@@ -138,6 +147,25 @@ class Consumer:
     def stop(self):
         """Ask `run` to return. Safe to call from another thread."""
         self._stopping.set()
+
+    def _process(self, callback, header, seq, payload):
+        envelope = json.loads(payload)
+        attributes = {
+            "messaging.system": "zeromq",
+            "messaging.operation.type": "process",
+            "messaging.destination.name": self.sub_address,
+            "messaging.message.body.size": len(payload),
+            "bluesky.document.name": envelope["name"],
+            "bluesky_0mq_proxy2.consumer": self.name,
+            "bluesky_0mq_proxy2.seq": seq,
+        }
+        with tracer.start_as_current_span(
+            "bluesky_0mq_proxy2.consume",
+            context=propagate.extract(header),
+            kind=trace.SpanKind.CONSUMER,
+            attributes=attributes,
+        ):
+            callback(envelope)
 
     def _track(self, producer, seq, is_document):
         """Count documents skipped, by ``seq``, per Producer."""
@@ -236,6 +264,7 @@ def main():
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    setup_from_env(service_name=f"bluesky-0mq-proxy2-consumer-{args.name}")
     Consumer(args.sub, args.ack, args.name, args.hwm).run(print_envelope)
 
 

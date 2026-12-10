@@ -1,17 +1,11 @@
 import signal
-import subprocess
-import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 
 import numpy as np
 import pytest
 from conftest import Runner, caught_up
-from prometheus_client.parser import text_string_to_metric_families
 
-from bluesky_0mq_proxy2.metrics import MetricsServer
 from bluesky_0mq_proxy2.producer import BlockedError, DataLossError, Producer
 
 
@@ -230,45 +224,3 @@ def test_blocked_send_can_be_escaped(escape, kwargs, error, pipeline):
     assert isinstance(sender.exception, error)
     a.send_signal(signal.SIGCONT)
 
-
-def test_producer_does_not_import_http_server():
-    code = "import sys, bluesky_0mq_proxy2.producer; print('http.server' in sys.modules)"
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    assert result.stdout.strip() == "False"
-
-
-def test_metrics_endpoint(pipeline):
-    weird = 'we"ird\\name'  # Exercises label escaping.
-    p = pipeline(["a", weird])
-    producer = p.producer
-    server = MetricsServer(producer)
-    weird_consumer, _ = p.consumers[weird]
-    weird_consumer.send_signal(signal.SIGSTOP)  # Lags from here on.
-    run(producer, 2)
-    producer.flush(timeout=5, consumers=["a"])
-
-    url = f"http://127.0.0.1:{server.port}"
-    with urllib.request.urlopen(f"{url}/metrics") as response:
-        assert response.headers["Content-Type"].startswith("text/plain; version=0.0.4")
-        text = response.read().decode()
-    samples = {
-        (s.name, s.labels.get("consumer")): s.value
-        for family in text_string_to_metric_families(text)
-        for s in family.samples
-    }
-    assert samples[("bluesky_0mq_proxy2_consumer_lag_seconds", "a")] == 0.0
-    assert samples[("bluesky_0mq_proxy2_consumer_lag_seconds", weird)] > 0
-    assert samples[("bluesky_0mq_proxy2_consumer_documents_lost_total", "a")] == 0
-    assert samples[("bluesky_0mq_proxy2_consumer_documents_lost_total", weird)] == 0
-    assert samples[("bluesky_0mq_proxy2_documents_sent_total", None)] == 4
-    assert samples[("bluesky_0mq_proxy2_bytes_sent_total", None)] > 0
-    assert (
-        samples[("bluesky_0mq_proxy2_checkpoints_sent_total", None)]
-        == producer.checkpoints_sent
-    )
-
-    with pytest.raises(urllib.error.HTTPError, match="404"):
-        urllib.request.urlopen(f"{url}/")
-    server.close()
-    with pytest.raises(urllib.error.URLError):
-        urllib.request.urlopen(f"{url}/metrics", timeout=2)

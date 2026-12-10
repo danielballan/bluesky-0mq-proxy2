@@ -26,19 +26,26 @@ the Producer, where the payload is JSON with:
 """
 
 import argparse
+import bisect
 import json
 import logging
 import signal
 import threading
+import time
 import uuid
 
 import zmq
 from opentelemetry import propagate, trace
 
+from . import metrics
+from .metrics import Metric, histogram_samples
 from .tracing import setup_from_env
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
 tracer = trace.get_tracer("bluesky_0mq_proxy2")
+
+# Upper bounds, in seconds, of the histogram of callback durations.
+CALLBACK_BUCKETS = (0.001, 0.01, 0.1, 1.0, 10.0)
 
 
 class Consumer:
@@ -67,7 +74,9 @@ class Consumer:
     >>> consumer.run(lambda envelope: print(envelope["name"]))  # blocks
 
     To embed a Consumer in a larger program, run it in a thread and call
-    `stop` from another.
+    `stop` from another. Serve its metrics (documents processed, callback
+    durations) to Prometheus with ``MetricsServer(consumer, port=9100)``
+    from `bluesky_0mq_proxy2.metrics`.
     """
 
     def __init__(self, sub_address, ack_address, name, hwm=1000):
@@ -82,6 +91,11 @@ class Consumer:
         self._last_seq = 0
         self._before = 0
         self._lost = 0
+        self._processed_by_name = {}  # Document name -> number processed
+        self._callback_seconds = 0.0  # Time in the callback: total, and per bucket
+        self._callback_counts = [0] * (len(CALLBACK_BUCKETS) + 1)
+        self._missed_total = 0  # Documents not received, over all Producers
+        self._confirmed_total = 0
         self._stopping = threading.Event()
         self._ctx = zmq.Context()
         self._sub = self._ctx.socket(zmq.SUB)
@@ -108,8 +122,7 @@ class Consumer:
         ----------
         callback : callable
             Called with each envelope, a dict with keys ``"name"``, ``"doc"``
-            and ``"context"`` (whatever the Producer was given, possibly
-            empty).
+            and ``"context"`` (whatever the Producer was given, possibly empty).
         """
         logger.info(
             "Consumer %r started: sub=%s ack=%s instance=%s",
@@ -159,6 +172,7 @@ class Consumer:
             "bluesky_0mq_proxy2.consumer": self.name,
             "bluesky_0mq_proxy2.seq": seq,
         }
+        start = time.monotonic()
         with tracer.start_as_current_span(
             "bluesky_0mq_proxy2.consume",
             context=propagate.extract(header),
@@ -166,6 +180,44 @@ class Consumer:
             attributes=attributes,
         ):
             callback(envelope)
+        elapsed = time.monotonic() - start
+        name = envelope["name"]
+        self._processed_by_name[name] = self._processed_by_name.get(name, 0) + 1
+        self._callback_seconds += elapsed
+        self._callback_counts[bisect.bisect_left(CALLBACK_BUCKETS, elapsed)] += 1
+
+    def metrics(self):
+        """Return this Consumer's metrics, a list of `bluesky_0mq_proxy2.metrics.Metric`."""
+        return [
+            Metric(
+                "consumer_documents_processed_total",
+                "counter",
+                "Documents passed to the callback, by document name.",
+                [
+                    ("", {"document": name}, count)
+                    for name, count in sorted(self._processed_by_name.items())
+                ],
+            ),
+            Metric(
+                "consumer_callback_seconds",
+                "histogram",
+                "Time the callback took per document.",
+                histogram_samples(CALLBACK_BUCKETS, self._callback_counts, self._callback_seconds),
+            ),
+            Metric(
+                "consumer_documents_missed_total",
+                "counter",
+                "Documents this Consumer did not receive: sent before it "
+                "connected, or skipped in transit (by seq, so exact).",
+                [("", {}, self._missed_total)],
+            ),
+            Metric(
+                "consumer_checkpoints_confirmed_total",
+                "counter",
+                "Checkpoints confirmed to the Producer.",
+                [("", {}, self._confirmed_total)],
+            ),
+        ]
 
     def _track(self, producer, seq, is_document):
         """Count documents skipped, by ``seq``, per Producer."""
@@ -175,6 +227,7 @@ class Consumer:
             self._last_seq = seq
             self._before = seq - 1 if is_document else seq
             self._lost = 0
+            self._missed_total += self._before
             if self._before:
                 logger.error(
                     "Producer %s had sent %d documents before this Consumer "
@@ -188,6 +241,7 @@ class Consumer:
         gap = seq - self._last_seq - (1 if is_document else 0)
         if gap > 0:
             self._lost += gap
+            self._missed_total += gap
             logger.error(
                 "Missed %d documents from Producer %s (seq %d to %d)",
                 gap,
@@ -217,6 +271,7 @@ class Consumer:
             self._ack.send_multipart(
                 [b"checkpoint", json.dumps(ack).encode()], flags=zmq.NOBLOCK
             )
+            self._confirmed_total += 1
         except zmq.Again:
             logger.warning("Could not confirm checkpoint %s to Producer", counter)
 
@@ -258,6 +313,7 @@ def main():
         default=1000,
         help="high-water mark of the SUB socket, in messages (default: %(default)s)",
     )
+    metrics.add_arguments(parser)
     args = parser.parse_args()
     # Logs go to stderr, documents to stdout.
     logging.basicConfig(
@@ -265,7 +321,13 @@ def main():
     )
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     setup_from_env(service_name=f"bluesky-0mq-proxy2-consumer-{args.name}")
-    Consumer(args.sub, args.ack, args.name, args.hwm).run(print_envelope)
+    consumer = Consumer(args.sub, args.ack, args.name, args.hwm)
+    server = metrics.serve_from_arguments(consumer, args)
+    try:
+        consumer.run(print_envelope)
+    finally:
+        if server is not None:
+            server.close()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,9 @@ import time
 
 import zmq
 
+from . import metrics
+from .metrics import Metric
+
 logger = logging.getLogger("bluesky_0mq_proxy2")
 
 # Milliseconds a send to Consumers may block before the Proxy checks for a
@@ -45,6 +48,10 @@ class Proxy:
 
     >>> proxy = Proxy("ipc:///tmp/in", "ipc:///tmp/out")
     >>> proxy.start()  # blocks
+
+    Serve its metrics (messages forwarded, time blocked) to Prometheus with
+    ``MetricsServer(proxy, port=9100)`` from `bluesky_0mq_proxy2.metrics`,
+    before `start`.
     """
 
     def __init__(self, pull_address, pub_address, hwm=1000, linger=5.0):
@@ -55,6 +62,10 @@ class Proxy:
         self._ctx = zmq.Context()
         self._control_address = f"inproc://control-{id(self)}"
         self._pending = None  # Frames received but not yet sent to Consumers
+        self._forwarded = 0  # Messages and bytes forwarded
+        self._bytes = 0
+        self._blocked_since = None  # Monotonic time the pending send first failed
+        self._blocked_seconds = 0.0  # Total time spent blocked sending
         try:
             self._pull = self._ctx.socket(zmq.PULL)
             self._pull.set_hwm(hwm)
@@ -134,10 +145,56 @@ class Proxy:
                 self._pub.send_multipart(self._pending, copy=False)
             except zmq.Again:
                 # A Consumer's queue is full. Keep trying, but notice stop().
+                if self._blocked_since is None:
+                    self._blocked_since = time.monotonic()
                 if self._stop_requested():
                     return
             else:
-                self._pending = None
+                self._count_forwarded()
+
+    def _count_forwarded(self):
+        if self._blocked_since is not None:
+            self._blocked_seconds += time.monotonic() - self._blocked_since
+            self._blocked_since = None
+        self._forwarded += 1
+        self._bytes += sum(len(frame) for frame in self._pending)
+        self._pending = None
+
+    def metrics(self):
+        """Return this Proxy's metrics, a list of `bluesky_0mq_proxy2.metrics.Metric`."""
+        blocked_since = self._blocked_since  # Read once: another thread may clear it.
+        blocked_now = 0.0 if blocked_since is None else time.monotonic() - blocked_since
+
+        def single(value):
+            return [("", {}, value)]
+
+        return [
+            Metric(
+                "proxy_messages_forwarded_total",
+                "counter",
+                "Messages forwarded from the Producer to Consumers.",
+                single(self._forwarded),
+            ),
+            Metric(
+                "proxy_bytes_forwarded_total",
+                "counter",
+                "Bytes forwarded from the Producer to Consumers.",
+                single(self._bytes),
+            ),
+            Metric(
+                "proxy_send_blocked_seconds_total",
+                "counter",
+                "Seconds spent blocked sending to Consumers because one of "
+                "their queues was full.",
+                single(self._blocked_seconds),
+            ),
+            Metric(
+                "proxy_send_blocked_seconds",
+                "gauge",
+                "Seconds the current send has been blocked; 0 if not blocked.",
+                single(blocked_now),
+            ),
+        ]
 
     def _stop_requested(self):
         while self._control.poll(0):
@@ -165,7 +222,7 @@ class Proxy:
                     self._pending = self._pull.recv_multipart(copy=False)
                 self._pub.sndtimeo = remaining_ms()
                 self._pub.send_multipart(self._pending, copy=False)
-                self._pending = None
+                self._count_forwarded()
                 forwarded += 1
         except zmq.Again:
             timed_out = True
@@ -212,14 +269,20 @@ def main():
         help="seconds allowed at shutdown to deliver messages already "
         "received (default: %(default)s)",
     )
+    metrics.add_arguments(parser)
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     proxy = Proxy(args.pull, args.pub, args.hwm, args.linger)
+    server = metrics.serve_from_arguments(proxy, args)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: proxy.stop())
-    proxy.start()
+    try:
+        proxy.start()
+    finally:
+        if server is not None:
+            server.close()
 
 
 if __name__ == "__main__":

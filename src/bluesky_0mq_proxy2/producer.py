@@ -12,6 +12,7 @@ import uuid
 import zmq
 from opentelemetry import propagate, trace
 
+from .metrics import Metric
 from .serialization import safe_json_dump
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
@@ -138,7 +139,13 @@ class Producer:
         self._condition = threading.Condition()
         self._counter = 0  # Checkpoints sent
         self._seq = 0  # Documents sent
+        self._documents_by_name = {}  # Document name -> number sent
         self._bytes_sent = 0
+        self._blocked_total = 0  # Sends blocked by backpressure, and for how long
+        self._blocked_seconds = 0.0
+        self._flush_total = 0
+        self._flush_seconds = 0.0
+        self._handshake_seconds = 0.0  # Time the first document waited for Consumers
         self._sent = {}  # Checkpoint counter -> (monotonic time sent, seq)
         # Consumer name -> last confirmed counter (0: none yet)
         self._confirmed = dict.fromkeys(self.consumers, 0)
@@ -209,6 +216,7 @@ class Producer:
                     self._seq -= 1
                 raise
             with self._condition:
+                self._documents_by_name[name] = self._documents_by_name.get(name, 0) + 1
                 self._bytes_sent += len(payload)
             # Checkpoint at the end of each run too, so lags() covers its last
             # documents even if they came faster than checkpoint_interval.
@@ -270,12 +278,17 @@ class Producer:
         if unknown := names - self.consumers:
             raise ValueError(f"Unknown Consumers: {sorted(unknown)}")
         attributes = {"bluesky_0mq_proxy2.consumers": sorted(names)}
-        with tracer.start_as_current_span("bluesky_0mq_proxy2.flush", attributes=attributes):
-            self._flush(names, timeout)
-
-    def _flush(self, names, timeout):
-        counter = self.checkpoint()
         start = time.monotonic()
+        try:
+            with tracer.start_as_current_span("bluesky_0mq_proxy2.flush", attributes=attributes):
+                self._flush(names, timeout, start)
+        finally:
+            with self._condition:
+                self._flush_total += 1
+                self._flush_seconds += time.monotonic() - start
+
+    def _flush(self, names, timeout, start):
+        counter = self.checkpoint()
         next_warning = self.warn_after
         with self._condition:
             while behind := sorted(n for n in names if self._confirmed[n] < counter):
@@ -320,17 +333,20 @@ class Producer:
             confirmed was sent, or 0.0 if it has confirmed the latest one.
             Documents sent since the latest checkpoint are not counted.
         """
-        now = time.monotonic()
         with self._condition:
-            result = {}
-            for name, confirmed in self._confirmed.items():
-                if confirmed >= self._counter:
-                    result[name] = 0.0
-                else:
-                    # Fall back to the oldest kept if that one was pruned.
-                    sent, _ = self._sent.get(confirmed + 1) or next(iter(self._sent.values()))
-                    result[name] = now - sent
-            return result
+            return self._lags_locked()
+
+    def _lags_locked(self):
+        now = time.monotonic()
+        result = {}
+        for name, confirmed in self._confirmed.items():
+            if confirmed >= self._counter:
+                result[name] = 0.0
+            else:
+                # Fall back to the oldest kept if that one was pruned.
+                sent, _ = self._sent.get(confirmed + 1) or next(iter(self._sent.values()))
+                result[name] = now - sent
+        return result
 
     def losses(self):
         """Return how many documents each Consumer may have missed, in total.
@@ -345,6 +361,86 @@ class Producer:
         """
         with self._condition:
             return dict(self._lost)
+
+    def metrics(self):
+        """Return this Producer's metrics, a list of `bluesky_0mq_proxy2.metrics.Metric`."""
+
+        def per_consumer(values):
+            return [("", {"consumer": name}, value) for name, value in sorted(values.items())]
+
+        def single(value):
+            return [("", {}, value)]
+
+        with self._condition:
+            return [
+                Metric(
+                    "consumer_lag_seconds",
+                    "gauge",
+                    "Seconds since the first checkpoint the Consumer has not "
+                    "confirmed was sent; 0 if up to date.",
+                    per_consumer(self._lags_locked()),
+                ),
+                Metric(
+                    "consumer_documents_lost_total",
+                    "counter",
+                    "Documents the Consumer may have missed, which are not replayed.",
+                    per_consumer(self._lost),
+                ),
+                Metric(
+                    "consumer_confirmed_checkpoint",
+                    "gauge",
+                    "Counter of the last checkpoint the Consumer confirmed.",
+                    per_consumer(self._confirmed),
+                ),
+                Metric(
+                    "documents_sent_total",
+                    "counter",
+                    "Documents sent to the Proxy, by document name.",
+                    [
+                        ("", {"document": name}, count)
+                        for name, count in sorted(self._documents_by_name.items())
+                    ],
+                ),
+                Metric(
+                    "bytes_sent_total",
+                    "counter",
+                    "Bytes of serialized documents sent to the Proxy.",
+                    single(self._bytes_sent),
+                ),
+                Metric(
+                    "checkpoints_sent_total",
+                    "counter",
+                    "Checkpoints sent to the Proxy.",
+                    single(self._counter),
+                ),
+                Metric(
+                    "blocked_total",
+                    "counter",
+                    "Sends blocked by backpressure.",
+                    single(self._blocked_total),
+                ),
+                Metric(
+                    "blocked_seconds_total",
+                    "counter",
+                    "Seconds sends were blocked by backpressure, during which "
+                    "the RunEngine could not proceed.",
+                    single(self._blocked_seconds),
+                ),
+                Metric("flush_total", "counter", "Calls to flush.", single(self._flush_total)),
+                Metric(
+                    "flush_seconds_total",
+                    "counter",
+                    "Seconds spent in flush.",
+                    single(self._flush_seconds),
+                ),
+                Metric(
+                    "handshake_seconds",
+                    "gauge",
+                    "Seconds the first document waited for every Consumer to "
+                    "confirm a checkpoint; 0 until they all have.",
+                    single(self._handshake_seconds),
+                ),
+            ]
 
     def close(self, linger=5.0):
         """Stop, allowing ``linger`` seconds to send documents still queued.
@@ -377,6 +473,7 @@ class Producer:
                     missing = sorted(n for n, c in self._confirmed.items() if c == 0)
                     if not missing:
                         self._connected = True
+                        self._handshake_seconds = time.monotonic() - start
                         return
                 span.set_attribute("bluesky_0mq_proxy2.consumers_behind", missing)
                 elapsed = time.monotonic() - start
@@ -454,8 +551,14 @@ class Producer:
         # Blocked. Keep trying, as backpressure requires, but say so
         # periodically, and give up on close() or after block_timeout. A span
         # covers the time blocked.
-        with tracer.start_as_current_span("bluesky_0mq_proxy2.blocked") as span:
-            self._retry_send(frames, span, time.monotonic())
+        start = time.monotonic()
+        try:
+            with tracer.start_as_current_span("bluesky_0mq_proxy2.blocked") as span:
+                self._retry_send(frames, span, start)
+        finally:
+            with self._condition:
+                self._blocked_total += 1
+                self._blocked_seconds += time.monotonic() - start
 
     def _retry_send(self, frames, span, start):
         next_warning = self.warn_after

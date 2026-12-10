@@ -152,9 +152,23 @@ collection (e.g., Prometheus).
 
 The Producer sends CHECKPOINT messages whether or not documents are flowing,
 so a Consumer that dies between runs shows up as lagging right away, not at
-the next run. The metrics are, per Consumer, the lag and the number of
-documents it may have missed, and in total, the numbers of documents, bytes,
-and checkpoints sent.
+the next run.
+
+All three components have metrics, served at `/metrics` by
+`bluesky_0mq_proxy2.metrics.MetricsServer` (the Proxy and the Consumer
+command lines take `--metrics-port`). Counting them costs an integer
+increment or two per message; the Consumer also times each callback.
+
+- Producer: per Consumer, the lag, the documents it may have missed, and the
+  last checkpoint it confirmed; documents sent by name, bytes and checkpoints
+  sent; how often and for how long sends were blocked by backpressure (time
+  the RunEngine could not proceed); how often and for how long `flush` waited;
+  how long the first document waited for the Consumers to connect.
+- Proxy: messages and bytes forwarded; how long it has been blocked sending to
+  a Consumer whose queue is full, now and in total.
+- Consumer: documents processed by name; a histogram of callback durations;
+  documents it did not receive (by `seq`, so exact, unlike the Producer's
+  upper bound); checkpoints confirmed.
 
 ### Synchronization
 
@@ -264,6 +278,10 @@ To see the startup handshake, run the demo with the Proxy but no Consumer: it bl
 before the first document, warning periodically, and proceeds once the Consumer is
 started. Loss detection needs a Consumer or the Proxy to die while a Producer
 keeps running.
+
+To see the metrics, start the Proxy and the Consumer with `--metrics-port 9301`
+and `--metrics-port 9302`, then `curl localhost:9301/metrics` (and 9302) while
+or after the demo runs. The demo prints the Producer's own metrics.
 
 To see the trace, export `OTEL_EXPORTER_OTLP_ENDPOINT` (for instance
 `http://localhost:4318` for a local Jaeger) in the terminals of the Consumer

@@ -201,8 +201,15 @@ class Producer:
             with self._condition:
                 self._seq += 1
                 seq = self._seq
+            try:
+                self._send_locked([b"document", self._header(seq), payload])
+            except BaseException:
+                # Not sent, so not counted: seq is the number of documents sent.
+                with self._condition:
+                    self._seq -= 1
+                raise
+            with self._condition:
                 self._bytes_sent += len(payload)
-            self._send_locked([b"document", self._header(seq), payload])
             # Checkpoint at the end of each run too, so lags() covers its last
             # documents even if they came faster than checkpoint_interval.
             due = time.monotonic() - self._last_checkpoint >= self.checkpoint_interval
@@ -400,13 +407,20 @@ class Producer:
             self._last_checkpoint = time.monotonic()
         payload = json.dumps({"counter": counter}).encode()
         frames = [b"checkpoint", self._header(seq), payload]
-        if block:
-            self._send_locked(frames)
-        else:
-            try:
+        try:
+            if block:
+                self._send_locked(frames)
+            else:
                 self._push.send_multipart(frames, flags=zmq.NOBLOCK)
-            except zmq.Again:
-                pass  # The queue is full, so the Producer is hardly idle.
+        except BaseException as exc:
+            # Not sent, so not counted. Nothing else has taken a counter
+            # since: that needs the push lock, which this thread holds.
+            with self._condition:
+                del self._sent[counter]
+                self._counter -= 1
+            if block or not isinstance(exc, zmq.Again):
+                raise
+            # The queue is full, so the Producer is hardly idle.
         return counter
 
     def _prune_sent_locked(self):

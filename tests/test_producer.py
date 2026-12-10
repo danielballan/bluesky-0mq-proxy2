@@ -8,7 +8,7 @@ import urllib.request
 
 import numpy as np
 import pytest
-from conftest import Runner
+from conftest import Runner, caught_up
 from prometheus_client.parser import text_string_to_metric_families
 
 from bluesky_0mq_proxy2.metrics import MetricsServer
@@ -43,7 +43,7 @@ def test_flush_lags_and_backpressure(pipeline):
 
     run(producer, 3)
     producer.flush(timeout=5)
-    assert producer.lags() == {"a": 0.0, "b": 0.0}
+    assert caught_up(producer)
 
     # Stall b. The stop document sends a checkpoint, so lags() sees it.
     b, _ = p.consumers["b"]
@@ -51,7 +51,7 @@ def test_flush_lags_and_backpressure(pipeline):
     run(producer, 3)
     time.sleep(1)
     lags = producer.lags()
-    assert lags["a"] == 0.0
+    assert lags["a"] < 0.5  # Up to date, but for an idle checkpoint in flight.
     assert lags["b"] >= 0.9
     with pytest.raises(TimeoutError, match=r"\['b'\]"):
         producer.flush(timeout=1)
@@ -66,7 +66,7 @@ def test_flush_lags_and_backpressure(pipeline):
     big.join(60)
     assert not big.is_alive()
     producer.flush(timeout=30)
-    assert producer.lags() == {"a": 0.0, "b": 0.0}
+    assert caught_up(producer)
     assert producer.losses() == {"a": 0, "b": 0}
 
     # Nothing lost: 3 runs of (start, events, stop).
@@ -115,7 +115,7 @@ def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_produce
     with pytest.raises(BlockedError, match=r"\['ghost'\]"):
         run(producer, 1)
     lags = producer.lags()
-    assert lags["a"] == 0.0
+    assert lags["a"] < 0.5  # Up to date, but for an idle checkpoint in flight.
     assert lags["ghost"] > 0  # Lagging, though it never connected.
 
     with pytest.raises(ValueError, match="typo"):
@@ -199,14 +199,14 @@ def test_lags_update_while_idle(pipeline):
     p = pipeline(["a"], checkpoint_interval=0.2)
     a, _ = p.consumers["a"]
     time.sleep(0.5)
-    assert p.producer.lags() == {"a": 0.0}
+    assert caught_up(p.producer)
     # No documents are sent, yet a stalled Consumer shows up as lagging.
     a.send_signal(signal.SIGSTOP)
     time.sleep(1)
     assert p.producer.lags()["a"] > 0.5
     a.send_signal(signal.SIGCONT)
     p.producer.flush(timeout=5)
-    assert p.producer.lags() == {"a": 0.0}
+    assert caught_up(p.producer)
 
 
 @pytest.mark.parametrize(

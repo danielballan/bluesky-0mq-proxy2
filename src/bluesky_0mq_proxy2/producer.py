@@ -103,7 +103,7 @@ class Producer:
     >>> RE.subscribe(producer)
     >>> RE(plan())
     >>> producer.flush(timeout=10)  # wait until Consumers have everything
-    >>> producer.lags()
+    >>> producer.lags()  # small: an idle checkpoint may be in flight
     {'tiled-writer': 0.0}
     >>> producer.losses()
     {'tiled-writer': 0}

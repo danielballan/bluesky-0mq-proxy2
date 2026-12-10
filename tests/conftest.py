@@ -130,6 +130,15 @@ def pipeline(start_proxy, spawn_consumer, make_producer):
     return pipeline
 
 
+def caught_up(producer, limit=0.5):
+    """Whether every Consumer has confirmed all but the newest checkpoint.
+
+    Idle checkpoints go out every ``checkpoint_interval``, so right after a
+    flush a Consumer's lag is small, not exactly zero.
+    """
+    return all(lag < limit for lag in producer.lags().values())
+
+
 class Runner(threading.Thread):
     """Run ``target`` in a thread, keeping the exception it raises, if any."""
 

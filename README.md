@@ -230,7 +230,8 @@ Proxy and the Consumer with Ctrl+C.
 
 To see the startup handshake, run the demo with the Proxy but no Consumer: it blocks
 before the first document, warning periodically, and proceeds once the Consumer is
-started. Loss detection needs a Consumer to die while a Producer keeps running.
+started. Loss detection needs a Consumer or the Proxy to die while a Producer
+keeps running.
 
 Run the tests with:
 

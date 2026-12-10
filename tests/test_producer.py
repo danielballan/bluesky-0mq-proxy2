@@ -160,6 +160,41 @@ def test_restarted_consumer_is_reported(pipeline, spawn_consumer, caplog):
     assert len(b_output.read_text().splitlines()) == 5 + 5  # Runs 1 and 3
 
 
+def test_proxy_restart_is_reported(spawn, spawn_consumer, make_producer, addrs):
+    """Documents in a Proxy that dies are lost, and the loss is accounted for."""
+    proxy_args = ["--pull", addrs.pull, "--pub", addrs.pub, "--hwm", "10"]
+    proxy = spawn("proxy", *proxy_args)
+    a, output = spawn_consumer("a")
+    producer = make_producer(["a"], hwm=10, checkpoint_interval=0.1)
+    producer.wait_for_consumers(timeout=10)
+
+    # Stall the Consumer so that the Proxy is holding messages, then kill it.
+    a.send_signal(signal.SIGSTOP)
+    sender = Runner(run, producer, 2000)
+    sender.join(1)
+    assert sender.is_alive()
+    proxy.kill()
+    proxy.wait(10)
+    spawn("proxy", *proxy_args)
+    a.send_signal(signal.SIGCONT)
+
+    # The Producer and the Consumer reconnect; the run finishes.
+    sender.join(30)
+    assert not sender.is_alive()
+    assert sender.exception is None
+    with pytest.raises(DataLossError, match="'a' up to") as info:
+        producer.flush(timeout=10)
+    lost = info.value.losses["a"]
+    assert lost > 0
+    assert producer.losses() == {"a": lost}
+    producer.flush(timeout=5)
+
+    # Every document not printed is counted as lost.
+    a.send_signal(signal.SIGTERM)
+    assert a.wait(10) == 0
+    assert len(output.read_text().splitlines()) == 2002 - lost
+
+
 def test_lags_update_while_idle(pipeline):
     p = pipeline(["a"], checkpoint_interval=0.2)
     a, _ = p.consumers["a"]

@@ -1,23 +1,51 @@
 """A Consumer that receives documents from the Proxy and confirms checkpoints.
 
-Messages from the Producer, via the Proxy, have two frames, a kind and a JSON
-payload:
+Messages from the Producer, via the Proxy, have three frames: a kind, a JSON
+header and a JSON payload.
 
-- ``[b"document", {"name": ..., "doc": ..., <context>}]``
-- ``[b"checkpoint", {"uuid": ..., "counter": ...}]``
+- ``[b"document", header, {"name": ..., "doc": ..., "context": {...}}]``
+- ``[b"checkpoint", header, {"counter": ...}]``
 
-The Consumer confirms a checkpoint by sending the payload back to the Producer
-unchanged, with its name: ``[b"checkpoint", <payload>, <name>]``.
+The header is ``{"uuid": ..., "seq": ...}``: an id unique to the Producer
+process, and the number of documents it has sent so far, counting this one
+if it is a document. A gap in ``seq`` means documents were lost in transit.
+When a trace is active in the Producer, the header also carries its W3C
+``traceparent`` (and ``tracestate``), so that the span the Consumer opens
+for the document belongs to that trace.
+
+The Consumer confirms a checkpoint by sending ``[b"checkpoint", payload]`` to
+the Producer, where the payload is JSON with:
+
+- ``uuid`` and ``counter``: echoed from the checkpoint
+- ``consumer``: this Consumer's name
+- ``instance``: an id unique to this Consumer process, so that the Producer
+  can tell a restarted Consumer from one that kept running
+- ``before``: how many documents the Producer had sent before this instance
+  received anything from it
+- ``lost``: how many documents this instance has seen skipped since then
 """
 
 import argparse
+import bisect
 import json
 import logging
 import signal
+import threading
+import time
+import uuid
 
 import zmq
+from opentelemetry import propagate, trace
+
+from . import metrics
+from .metrics import Metric, histogram_samples
+from .tracing import setup_from_env
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
+tracer = trace.get_tracer("bluesky_0mq_proxy2")
+
+# Upper bounds, in seconds, of the histogram of callback durations.
+CALLBACK_BUCKETS = (0.001, 0.01, 0.1, 1.0, 10.0)
 
 
 class Consumer:
@@ -31,20 +59,44 @@ class Consumer:
         Address of the Producer's PULL socket, for checkpoint confirmations.
     name : str
         Name sent with each confirmation, so the Producer can tell Consumers
-        apart.
+        apart. Each running Consumer needs its own name.
     hwm : int, optional
         High-water mark of the SUB socket, in messages.
+
+    Attributes
+    ----------
+    instance : str
+        Id of this Consumer process, sent with each confirmation.
 
     Examples
     --------
     >>> consumer = Consumer("ipc:///tmp/out", "ipc:///tmp/ack", "printer")
     >>> consumer.run(lambda envelope: print(envelope["name"]))  # blocks
+
+    To embed a Consumer in a larger program, run it in a thread and call
+    `stop` from another. Serve its metrics (documents processed, callback
+    durations) to Prometheus with ``MetricsServer(consumer, port=9100)``
+    from `bluesky_0mq_proxy2.metrics`.
     """
 
     def __init__(self, sub_address, ack_address, name, hwm=1000):
         self.sub_address = sub_address
         self.ack_address = ack_address
         self.name = name
+        self.instance = str(uuid.uuid4())
+        # Per Producer (by uuid): the last seq received, how many documents it
+        # had sent before the first message received here, and how many have
+        # been skipped since.
+        self._producer = None
+        self._last_seq = 0
+        self._before = 0
+        self._lost = 0
+        self._processed_by_name = {}  # Document name -> number processed
+        self._callback_seconds = 0.0  # Time in the callback: total, and per bucket
+        self._callback_counts = [0] * (len(CALLBACK_BUCKETS) + 1)
+        self._missed_total = 0  # Documents not received, over all Producers
+        self._confirmed_total = 0
+        self._stopping = threading.Event()
         self._ctx = zmq.Context()
         self._sub = self._ctx.socket(zmq.SUB)
         self._sub.set_hwm(hwm)
@@ -54,27 +106,49 @@ class Consumer:
         self._ack.connect(ack_address)
 
     def run(self, callback):
-        """Pass each document envelope to ``callback`` until interrupted.
+        """Pass each document envelope to ``callback`` until `stop` or Ctrl+C.
+
+        A checkpoint is confirmed once ``callback`` has returned for every
+        document before it, so the Producer takes a confirmation to mean that
+        those documents have been processed. A ``callback`` that only queues
+        the document for another thread confirms more than has happened.
+
+        Each call runs in a span named ``bluesky_0mq_proxy2.consume``,
+        a child of the span that was active in the Producer when the document
+        was sent, if any. Returns once stopped; the sockets are then closed
+        and the Consumer cannot be run again.
 
         Parameters
         ----------
         callback : callable
             Called with each envelope, a dict with keys ``"name"``, ``"doc"``
-            and any context from the Producer.
+            and ``"context"`` (whatever the Producer was given, possibly empty).
         """
         logger.info(
-            "Consumer %r started: sub=%s ack=%s",
+            "Consumer %r started: sub=%s ack=%s instance=%s",
             self.name,
             self.sub_address,
             self.ack_address,
+            self.instance,
         )
         try:
-            while True:
-                kind, payload = self._sub.recv_multipart()
+            while not self._stopping.is_set():
+                if not self._sub.poll(100):
+                    continue
+                frames = self._sub.recv_multipart()
+                try:
+                    kind, header, payload = frames
+                    header = json.loads(header)
+                    producer, seq = header["uuid"], int(header["seq"])
+                except (ValueError, KeyError, TypeError):
+                    logger.warning("Ignoring malformed message %r", frames[:2])
+                    continue
                 if kind == b"document":
-                    callback(json.loads(payload))
+                    self._track(producer, seq, is_document=True)
+                    self._process(callback, header, seq, payload)
                 elif kind == b"checkpoint":
-                    self._confirm(payload)
+                    self._track(producer, seq, is_document=False)
+                    self._confirm(producer, payload)
                 else:
                     logger.warning("Ignoring message of unknown kind %r", kind)
         except KeyboardInterrupt:
@@ -83,15 +157,123 @@ class Consumer:
             self._ctx.destroy(linger=0)
             logger.info("Consumer %r stopped", self.name)
 
-    def _confirm(self, payload):
+    def stop(self):
+        """Ask `run` to return. Safe to call from another thread."""
+        self._stopping.set()
+
+    def _process(self, callback, header, seq, payload):
+        envelope = json.loads(payload)
+        attributes = {
+            "messaging.system": "zeromq",
+            "messaging.operation.type": "process",
+            "messaging.destination.name": self.sub_address,
+            "messaging.message.body.size": len(payload),
+            "bluesky.document.name": envelope["name"],
+            "bluesky_0mq_proxy2.consumer": self.name,
+            "bluesky_0mq_proxy2.seq": seq,
+        }
+        start = time.monotonic()
+        with tracer.start_as_current_span(
+            "bluesky_0mq_proxy2.consume",
+            context=propagate.extract(header),
+            kind=trace.SpanKind.CONSUMER,
+            attributes=attributes,
+        ):
+            callback(envelope)
+        elapsed = time.monotonic() - start
+        name = envelope["name"]
+        self._processed_by_name[name] = self._processed_by_name.get(name, 0) + 1
+        self._callback_seconds += elapsed
+        self._callback_counts[bisect.bisect_left(CALLBACK_BUCKETS, elapsed)] += 1
+
+    def metrics(self):
+        """Return this Consumer's metrics, a list of `bluesky_0mq_proxy2.metrics.Metric`."""
+        return [
+            Metric(
+                "consumer_documents_processed_total",
+                "counter",
+                "Documents passed to the callback, by document name.",
+                [
+                    ("", {"document": name}, count)
+                    for name, count in sorted(self._processed_by_name.items())
+                ],
+            ),
+            Metric(
+                "consumer_callback_seconds",
+                "histogram",
+                "Time the callback took per document.",
+                histogram_samples(CALLBACK_BUCKETS, self._callback_counts, self._callback_seconds),
+            ),
+            Metric(
+                "consumer_documents_missed_total",
+                "counter",
+                "Documents this Consumer did not receive: sent before it "
+                "connected, or skipped in transit (by seq, so exact).",
+                [("", {}, self._missed_total)],
+            ),
+            Metric(
+                "consumer_checkpoints_confirmed_total",
+                "counter",
+                "Checkpoints confirmed to the Producer.",
+                [("", {}, self._confirmed_total)],
+            ),
+        ]
+
+    def _track(self, producer, seq, is_document):
+        """Count documents skipped, by ``seq``, per Producer."""
+        if producer != self._producer:
+            # The first message from this Producer, which may have restarted.
+            self._producer = producer
+            self._last_seq = seq
+            self._before = seq - 1 if is_document else seq
+            self._lost = 0
+            self._missed_total += self._before
+            if self._before:
+                logger.error(
+                    "Producer %s had sent %d documents before this Consumer "
+                    "received anything from it",
+                    producer,
+                    self._before,
+                )
+            return
+        # A document's seq is one more than the previous message's; a
+        # checkpoint repeats it.
+        gap = seq - self._last_seq - (1 if is_document else 0)
+        if gap > 0:
+            self._lost += gap
+            self._missed_total += gap
+            logger.error(
+                "Missed %d documents from Producer %s (seq %d to %d)",
+                gap,
+                producer,
+                self._last_seq + 1,
+                self._last_seq + gap,
+            )
+        self._last_seq = max(self._last_seq, seq)
+
+    def _confirm(self, producer, payload):
+        try:
+            counter = json.loads(payload)["counter"]
+        except (ValueError, KeyError, TypeError):
+            logger.warning("Ignoring malformed checkpoint %r", payload)
+            return
+        ack = {
+            "uuid": producer,
+            "counter": counter,
+            "consumer": self.name,
+            "instance": self.instance,
+            "before": self._before,
+            "lost": self._lost,
+        }
         # Never block: a Consumer stuck here would stall the Proxy (NODROP)
         # and so the Producer. A dropped confirmation only shows up as lag.
         try:
             self._ack.send_multipart(
-                [b"checkpoint", payload, self.name.encode()], flags=zmq.NOBLOCK
+                [b"checkpoint", json.dumps(ack).encode()], flags=zmq.NOBLOCK
             )
+            self._confirmed_total += 1
         except zmq.Again:
-            logger.warning("Could not confirm checkpoint %s to Producer", payload)
+            logger.warning("Could not confirm checkpoint %s to Producer", counter)
 
 
 def print_envelope(envelope):
@@ -131,13 +313,21 @@ def main():
         default=1000,
         help="high-water mark of the SUB socket, in messages (default: %(default)s)",
     )
+    metrics.add_arguments(parser)
     args = parser.parse_args()
     # Logs go to stderr, documents to stdout.
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    Consumer(args.sub, args.ack, args.name, args.hwm).run(print_envelope)
+    setup_from_env(service_name=f"bluesky-0mq-proxy2-consumer-{args.name}")
+    consumer = Consumer(args.sub, args.ack, args.name, args.hwm)
+    server = metrics.serve_from_arguments(consumer, args)
+    try:
+        consumer.run(print_envelope)
+    finally:
+        if server is not None:
+            server.close()
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -13,13 +14,19 @@ from bluesky_0mq_proxy2.proxy import Proxy
 
 
 @pytest.fixture
-def addrs(tmp_path):
-    """IPC addresses: Proxy in (pull), Proxy out (pub), and confirmations (ack)."""
-    return SimpleNamespace(
-        pull=f"ipc://{tmp_path}/pull",
-        pub=f"ipc://{tmp_path}/pub",
-        ack=f"ipc://{tmp_path}/ack",
+def addrs():
+    """IPC addresses: Proxy in (pull), Proxy out (pub), and confirmations (ack).
+
+    Not under pytest's tmp_path: Unix socket paths are limited to about 100
+    bytes (macOS), which its nested directories exceed.
+    """
+    directory = tempfile.mkdtemp(prefix="0mq-")
+    yield SimpleNamespace(
+        pull=f"ipc://{directory}/pull",
+        pub=f"ipc://{directory}/pub",
+        ack=f"ipc://{directory}/ack",
     )
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 @pytest.fixture
@@ -77,12 +84,15 @@ def spawn():
 
 @pytest.fixture
 def spawn_consumer(spawn, addrs, tmp_path):
-    """Run a demo Consumer printing to a file. Returns (process, output path)."""
+    """Run a demo Consumer printing to a file. Returns (process, output path).
+
+    Output is appended, so a restarted Consumer continues the same file.
+    """
 
     def spawn_consumer(name):
         path = tmp_path / f"{name}.out"
         args = ["--sub", addrs.pub, "--ack", addrs.ack, "--name", name]
-        with open(path, "w") as stdout:
+        with open(path, "a") as stdout:
             return spawn("consumer", *args, stdout=stdout), path
 
     return spawn_consumer
@@ -102,13 +112,43 @@ def make_producer(addrs):
         producer.close(linger=0)
 
 
-def wait_for_consumers(producer, consumers=None, timeout=10):
-    """Flush repeatedly until Consumers are subscribed and confirming."""
-    deadline = time.monotonic() + timeout
-    while True:
+@pytest.fixture
+def pipeline(start_proxy, spawn_consumer, make_producer):
+    """Start a Proxy, Consumers, and a Producer that has heard from them all.
+
+    Returns a namespace with ``producer`` and ``consumers``, a dict of
+    name -> (process, output path).
+    """
+
+    def pipeline(names, proxy_kwargs=None, **producer_kwargs):
+        start_proxy(**(proxy_kwargs or {}))
+        consumers = {name: spawn_consumer(name) for name in names}
+        producer = make_producer(list(names), **producer_kwargs)
+        producer.wait_for_consumers(timeout=10)
+        return SimpleNamespace(producer=producer, consumers=consumers)
+
+    return pipeline
+
+
+def caught_up(producer, limit=0.5):
+    """Whether every Consumer has confirmed all but the newest checkpoint.
+
+    Idle checkpoints go out every ``checkpoint_interval``, so right after a
+    flush a Consumer's lag is small, not exactly zero.
+    """
+    return all(lag < limit for lag in producer.lags().values())
+
+
+class Runner(threading.Thread):
+    """Run ``target`` in a thread, keeping the exception it raises, if any."""
+
+    def __init__(self, target, *args):
+        super().__init__(target=self._run, args=(target, *args), daemon=True)
+        self.exception = None
+        self.start()
+
+    def _run(self, target, *args):
         try:
-            producer.flush(timeout=0.2, consumers=consumers)
-            return
-        except TimeoutError:
-            if time.monotonic() > deadline:
-                raise
+            target(*args)
+        except BaseException as exc:
+            self.exception = exc

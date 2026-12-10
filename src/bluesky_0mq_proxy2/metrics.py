@@ -1,54 +1,84 @@
-"""Serve a Producer's metrics to Prometheus.
+"""Serve metrics to Prometheus.
 
-Optional: import this only where metrics are wanted.
+The Producer, the Proxy and the Consumer each have a `metrics` method that
+returns a list of `Metric`. `MetricsServer` serves them over HTTP at
+``/metrics``. The HTTP server is imported only when one is started.
 """
 
-import http.server
 import logging
 import threading
+from collections import namedtuple
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
 
 PREFIX = "bluesky_0mq_proxy2"
 
+Metric = namedtuple("Metric", ["name", "kind", "help", "samples"])
+Metric.__doc__ = """One metric family, as in the Prometheus text format.
 
-def format_metrics(producer):
-    """Return a Producer's metrics in the Prometheus text exposition format.
+Attributes
+----------
+name : str
+    Without the ``bluesky_0mq_proxy2_`` prefix, which `format_metrics` adds.
+kind : str
+    ``"gauge"``, ``"counter"`` or ``"histogram"``.
+help : str
+    One line describing the metric.
+samples : list of (suffix, labels, value)
+    ``suffix`` is ``""`` for a plain sample, or ``"_bucket"``, ``"_sum"`` or
+    ``"_count"`` for a histogram (see `histogram_samples`); ``labels`` is a
+    dict.
+"""
+
+
+def histogram_samples(bounds, counts, total):
+    """Return the samples of a histogram.
 
     Parameters
     ----------
-    producer : Producer
-
-    Returns
-    -------
-    str
-        Each Consumer's lag (see `Producer.lags`) and the numbers of
-        documents and checkpoints sent.
+    bounds : sequence of float
+        Upper bounds of the buckets, ascending. The last bucket, up to
+        ``+Inf``, is implied.
+    counts : sequence of int
+        Observations in each bucket, one more than ``bounds``.
+    total : float
+        Sum of all observations.
     """
-    lines = [
-        f"# HELP {PREFIX}_consumer_lag_seconds Seconds since the first "
-        "checkpoint the Consumer has not confirmed was sent; 0 if up to date.",
-        f"# TYPE {PREFIX}_consumer_lag_seconds gauge",
-    ]
-    for name, lag in sorted(producer.lags().items()):
-        lines.append(f'{PREFIX}_consumer_lag_seconds{{consumer="{_escape(name)}"}} {lag}')
-    lines += [
-        f"# HELP {PREFIX}_documents_sent_total Documents sent to the Proxy.",
-        f"# TYPE {PREFIX}_documents_sent_total counter",
-        f"{PREFIX}_documents_sent_total {producer.documents_sent}",
-        f"# HELP {PREFIX}_checkpoints_sent_total Checkpoints sent to the Proxy.",
-        f"# TYPE {PREFIX}_checkpoints_sent_total counter",
-        f"{PREFIX}_checkpoints_sent_total {producer.checkpoints_sent}",
-    ]
+    samples = []
+    cumulative = 0
+    for bound, count in zip([*bounds, "+Inf"], counts):
+        cumulative += count
+        samples.append(("_bucket", {"le": bound}, cumulative))
+    samples.append(("_sum", {}, total))
+    samples.append(("_count", {}, cumulative))
+    return samples
+
+
+def format_metrics(source):
+    """Return ``source.metrics()`` in the Prometheus text exposition format.
+
+    Parameters
+    ----------
+    source : Producer, Proxy or Consumer
+        Anything with a ``metrics`` method returning a list of `Metric`.
+    """
+    lines = []
+    for metric in source.metrics():
+        name = f"{PREFIX}_{metric.name}"
+        lines.append(f"# HELP {name} {metric.help}")
+        lines.append(f"# TYPE {name} {metric.kind}")
+        for suffix, labels, value in metric.samples:
+            lines.append(f"{name}{suffix}{_format_labels(labels)} {value}")
     return "\n".join(lines) + "\n"
 
 
 class MetricsServer:
-    """Serve a Producer's metrics over HTTP at ``/metrics``, in a background thread.
+    """Serve a component's metrics over HTTP at ``/metrics``, in a background thread.
 
     Parameters
     ----------
-    producer : Producer
+    source : Producer, Proxy or Consumer
+        Anything with a ``metrics`` method returning a list of `Metric`.
     host : str, optional
         Address to listen on. Only this host can connect by default; use
         ``"0.0.0.0"`` for Prometheus on another host, which also needs the
@@ -67,13 +97,15 @@ class MetricsServer:
     >>> server.close()  # before producer.close()
     """
 
-    def __init__(self, producer, host="127.0.0.1", port=0):
+    def __init__(self, source, host="127.0.0.1", port=0):
+        import http.server  # Only where metrics are served.
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path != "/metrics":
                     self.send_error(404)
                     return
-                body = format_metrics(producer).encode()
+                body = format_metrics(source).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -94,6 +126,34 @@ class MetricsServer:
         """Stop serving."""
         self._server.shutdown()
         self._server.server_close()
+
+
+def add_arguments(parser):
+    """Add ``--metrics-port`` and ``--metrics-host`` to an argument parser."""
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        help="serve Prometheus metrics at /metrics on this port (default: not served)",
+    )
+    parser.add_argument(
+        "--metrics-host",
+        default="127.0.0.1",
+        help="address to serve metrics on (default: %(default)s)",
+    )
+
+
+def serve_from_arguments(source, args):
+    """Start a `MetricsServer` if ``--metrics-port`` was given. Returns it or None."""
+    if args.metrics_port is None:
+        return None
+    return MetricsServer(source, args.metrics_host, args.metrics_port)
+
+
+def _format_labels(labels):
+    if not labels:
+        return ""
+    inner = ",".join(f'{key}="{_escape(str(value))}"' for key, value in labels.items())
+    return "{" + inner + "}"
 
 
 def _escape(label_value):

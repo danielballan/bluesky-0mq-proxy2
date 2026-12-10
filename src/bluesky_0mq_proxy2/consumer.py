@@ -26,6 +26,7 @@ import argparse
 import json
 import logging
 import signal
+import threading
 import uuid
 
 import zmq
@@ -57,6 +58,9 @@ class Consumer:
     --------
     >>> consumer = Consumer("ipc:///tmp/out", "ipc:///tmp/ack", "printer")
     >>> consumer.run(lambda envelope: print(envelope["name"]))  # blocks
+
+    To embed a Consumer in a larger program, run it in a thread and call
+    `stop` from another.
     """
 
     def __init__(self, sub_address, ack_address, name, hwm=1000):
@@ -71,6 +75,7 @@ class Consumer:
         self._last_seq = 0
         self._before = 0
         self._lost = 0
+        self._stopping = threading.Event()
         self._ctx = zmq.Context()
         self._sub = self._ctx.socket(zmq.SUB)
         self._sub.set_hwm(hwm)
@@ -80,12 +85,15 @@ class Consumer:
         self._ack.connect(ack_address)
 
     def run(self, callback):
-        """Pass each document envelope to ``callback`` until interrupted.
+        """Pass each document envelope to ``callback`` until `stop` or Ctrl+C.
 
         A checkpoint is confirmed once ``callback`` has returned for every
         document before it, so the Producer takes a confirmation to mean that
         those documents have been processed. A ``callback`` that only queues
         the document for another thread confirms more than has happened.
+
+        Returns once stopped; the sockets are then closed and the Consumer
+        cannot be run again.
 
         Parameters
         ----------
@@ -102,7 +110,9 @@ class Consumer:
             self.instance,
         )
         try:
-            while True:
+            while not self._stopping.is_set():
+                if not self._sub.poll(100):
+                    continue
                 frames = self._sub.recv_multipart()
                 try:
                     kind, header, payload = frames
@@ -124,6 +134,10 @@ class Consumer:
         finally:
             self._ctx.destroy(linger=0)
             logger.info("Consumer %r stopped", self.name)
+
+    def stop(self):
+        """Ask `run` to return. Safe to call from another thread."""
+        self._stopping.set()
 
     def _track(self, producer, seq, is_document):
         """Count documents skipped, by ``seq``, per Producer."""

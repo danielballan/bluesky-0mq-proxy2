@@ -2,18 +2,10 @@ import signal
 import threading
 import time
 
-import numpy as np
 import pytest
-from conftest import Runner, caught_up
+from conftest import Runner, caught_up, run
 
 from bluesky_0mq_proxy2.producer import BlockedError, DataLossError, Producer
-
-
-def run(producer, n_events):
-    producer("start", {"uid": "s1"})
-    for i in range(n_events):
-        producer("event", {"seq_num": i + 1, "data": {"x": np.float64(i), "img": np.zeros((2, 2))}})
-    producer("stop", {"run_start": "s1"})
 
 
 @pytest.mark.parametrize(
@@ -21,9 +13,10 @@ def run(producer, n_events):
     [
         ({"consumers": []}, ValueError),
         ({"consumers": "a"}, TypeError),
+        ({"optional_consumers": ["a"]}, ValueError),
         ({"block_timeout": 0}, ValueError),
     ],
-    ids=["no-consumers", "consumers-str", "block_timeout-zero"],
+    ids=["no-consumers", "consumers-str", "both-kinds", "block_timeout-zero"],
 )
 def test_invalid_arguments(addrs, kwargs, error):
     kwargs = {"consumers": ["a"], **kwargs}
@@ -39,14 +32,14 @@ def test_flush_lags_and_backpressure(pipeline):
     producer.flush(timeout=5)
     assert caught_up(producer)
 
-    # Stall b. The stop document sends a checkpoint, so lags() sees it.
+    # Stall b. With no documents flowing, idle checkpoints show it lagging.
     b, _ = p.consumers["b"]
     b.send_signal(signal.SIGSTOP)
-    run(producer, 3)
     time.sleep(1)
     lags = producer.lags()
     assert lags["a"] < 0.5  # Up to date, but for an idle checkpoint in flight.
-    assert lags["b"] >= 0.9
+    assert lags["b"] > 0.5
+    run(producer, 3)  # Fits in the queues.
     with pytest.raises(TimeoutError, match=r"\['b'\]"):
         producer.flush(timeout=1)
     producer.flush(timeout=1, consumers=["a"])
@@ -189,20 +182,6 @@ def test_proxy_restart_is_reported(spawn, spawn_consumer, make_producer, addrs):
     assert len(output.read_text().splitlines()) == 2002 - lost
 
 
-def test_lags_update_while_idle(pipeline):
-    p = pipeline(["a"], checkpoint_interval=0.2)
-    a, _ = p.consumers["a"]
-    time.sleep(0.5)
-    assert caught_up(p.producer)
-    # No documents are sent, yet a stalled Consumer shows up as lagging.
-    a.send_signal(signal.SIGSTOP)
-    time.sleep(1)
-    assert p.producer.lags()["a"] > 0.5
-    a.send_signal(signal.SIGCONT)
-    p.producer.flush(timeout=5)
-    assert caught_up(p.producer)
-
-
 @pytest.mark.parametrize(
     "escape, kwargs, error",
     [("block_timeout", {"block_timeout": 1}, BlockedError), ("close", {}, RuntimeError)],
@@ -223,4 +202,3 @@ def test_blocked_send_can_be_escaped(escape, kwargs, error, pipeline):
     assert time.monotonic() - start < 5
     assert isinstance(sender.exception, error)
     a.send_signal(signal.SIGCONT)
-

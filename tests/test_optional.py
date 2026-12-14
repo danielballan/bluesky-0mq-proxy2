@@ -4,21 +4,9 @@ import signal
 import time
 
 import pytest
-from conftest import Runner
+from conftest import Runner, run
 
-from bluesky_0mq_proxy2.producer import DataLossError, Producer
-
-
-def run(producer, n_events):
-    producer("start", {"uid": "s1"})
-    for i in range(n_events):
-        producer("event", {"seq_num": i + 1, "data": "x" * 1000})
-    producer("stop", {"run_start": "s1"})
-
-
-def test_a_name_cannot_be_both(addrs):
-    with pytest.raises(ValueError, match="both"):
-        Producer(addrs.pull, addrs.ack, ["a"], optional_consumers=["a"])
+from bluesky_0mq_proxy2.producer import DataLossError
 
 
 def test_absent_optional_consumer_does_not_hold_the_first_document(

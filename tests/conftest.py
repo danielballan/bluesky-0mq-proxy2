@@ -6,11 +6,21 @@ import tempfile
 import threading
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import zmq
 
+from bluesky_0mq_proxy2.consumer import Consumer
 from bluesky_0mq_proxy2.producer import Producer
 from bluesky_0mq_proxy2.proxy import Proxy
+
+
+def run(producer, n_events):
+    """Send a run: start, `n_events` events, stop."""
+    producer("start", {"uid": "s1"})
+    for i in range(n_events):
+        producer("event", {"seq_num": i + 1, "data": {"x": np.float64(i), "img": np.zeros((2, 2))}})
+    producer("stop", {"run_start": "s1"})
 
 
 @pytest.fixture
@@ -100,6 +110,25 @@ def spawn_consumer(spawn, addrs, tmp_path):
             return spawn("consumer", *args, stdout=stdout), path
 
     return spawn_consumer
+
+
+@pytest.fixture
+def run_consumer(addrs):
+    """Run a Consumer in a thread; `callback` is called with each envelope."""
+    consumers = []
+
+    def run_consumer(name, callback, hwm=1000):
+        consumer = Consumer(addrs.pub, addrs.ack, name, hwm=hwm)
+        thread = threading.Thread(target=consumer.run, args=(callback,), daemon=True)
+        thread.start()
+        consumers.append((consumer, thread))
+        return consumer
+
+    yield run_consumer
+    for consumer, thread in consumers:
+        consumer.stop()
+        thread.join(10)
+        assert not thread.is_alive()
 
 
 @pytest.fixture

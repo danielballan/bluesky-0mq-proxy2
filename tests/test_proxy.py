@@ -43,20 +43,15 @@ def fill(push):
         return sent
 
 
-def test_fan_out(start_proxy, ctx, addrs):
-    start_proxy()
-    subs, push = connect(ctx, addrs, n_subs=2)
+def test_fan_out_and_backpressure(start_proxy, ctx, addrs):
+    start_proxy(hwm=10)
+    subs, push = connect(ctx, addrs, n_subs=2, hwm=10)
     for i in range(5):
         push.send(b"%d" % i)
     for sub in subs:
         assert [sub.recv() for _ in range(5)] == [b"0", b"1", b"2", b"3", b"4"]
-
-
-def test_stalled_consumer_blocks_producer(start_proxy, ctx, addrs):
-    start_proxy(hwm=10)
-    (sub,), push = connect(ctx, addrs, n_subs=1, hwm=10)
-    sent = fill(push)  # Would never return without backpressure.
-    assert sent > 0
+    # The Consumers stop reading: fill() would never return without backpressure.
+    assert fill(push) > 0
 
 
 @pytest.mark.parametrize("stalled", [False, True], ids=["idle", "stalled-consumer"])

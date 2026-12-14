@@ -111,6 +111,8 @@ CHECKPOINT message carries:
   before this Consumer process heard from it
 - `lost`: how many documents this Consumer process has seen skipped since
   then, judging by gaps in `seq`
+- `optional`: whether the Consumer was started as optional, so that the
+  Producer can warn when the two disagree
 
 ### Sockets
 
@@ -156,7 +158,8 @@ the first document, `flush` does not wait for them or raise for what they
 missed unless asked to by name, and their losses are logged at INFO. Their
 lags and losses are tracked and served as metrics like everyone else's. Start
 such a Consumer with `bluesky-0mq-proxy2-consumer --optional`, which connects
-to the second socket.
+to the second socket. The Producer warns if a Consumer was started as optional
+and it is not in `optional_consumers`, or the other way around.
 
 Dropping is per message, so an optional Consumer that falls behind may get an
 `event` without its `descriptor`, or a `stop` without its `start`. Its

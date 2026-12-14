@@ -207,7 +207,7 @@ def test_blocked_send_can_be_escaped(escape, kwargs, error, pipeline):
 
 
 def test_odd_confirmations(make_producer, ctx, addrs, caplog):
-    """Malformed and duplicate confirmations are survived."""
+    """Malformed, duplicate and misconfigured confirmations are survived."""
     producer = make_producer(["a"])
     producer.checkpoint()
     push = ctx.socket(zmq.PUSH)
@@ -215,7 +215,7 @@ def test_odd_confirmations(make_producer, ctx, addrs, caplog):
 
     def confirm(instance, lost, **fields):
         ack = {"uuid": producer.uuid, "consumer": "a", "instance": instance,
-               "counter": 1, "before": 0, "lost": lost, **fields}
+               "counter": 1, "before": 0, "lost": lost, "optional": False, **fields}
         push.send_multipart([b"checkpoint", json.dumps(ack).encode()])
 
     confirm("x", 0, consumer=["a"])  # Unhashable name: once, this killed the thread.
@@ -223,10 +223,11 @@ def test_odd_confirmations(make_producer, ctx, addrs, caplog):
     for _ in range(3):
         confirm("x", 4)
         confirm("y", 0)
+    confirm("y", 0, optional=True)  # a is required here.
     deadline = time.monotonic() + 5
-    while "alternate between two instances" not in caplog.text:
+    while "not started as such" not in caplog.text:
         assert time.monotonic() < deadline
         time.sleep(0.05)
-    time.sleep(0.2)  # The rest of the confirmations.
     assert producer.losses() == {"a": 4}
+    assert "alternate between two instances" in caplog.text
     assert "Error handling confirmations" in caplog.text

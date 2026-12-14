@@ -58,6 +58,7 @@ def test_prints_documents_and_confirms_checkpoints(wired):
     assert wired.first["uuid"] == PRODUCER
     assert wired.first["before"] == 0
     assert wired.first["lost"] == 0
+    assert wired.first["optional"] is False
 
     docs = [
         ("start", {"uid": "s1", "plan_name": "count"}),

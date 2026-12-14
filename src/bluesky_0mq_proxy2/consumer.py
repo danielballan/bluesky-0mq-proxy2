@@ -23,6 +23,7 @@ the Producer, where the payload is JSON with:
 - `before`: how many documents the Producer had sent before this instance
   received anything from it
 - `lost`: how many documents this instance has seen skipped since then
+- `optional`: whether this Consumer was started as optional
 """
 
 import argparse
@@ -65,8 +66,8 @@ class Consumer:
     optional : bool, optional
         Whether this Consumer is optional (named in the Producer's
         `optional_consumers` and connected to the Proxy's second PUB
-        socket). Affects only logging: missed documents are then expected,
-        and logged at INFO rather than ERROR.
+        socket). Missed documents are then expected, and logged at INFO
+        rather than ERROR. The Producer warns if it disagrees.
 
     Attributes
     ----------
@@ -277,6 +278,7 @@ class Consumer:
             "instance": self.instance,
             "before": self._before,
             "lost": self._lost,
+            "optional": self.optional,
         }
         # Never block: a Consumer stuck here would stall the Proxy (NODROP)
         # and so the Producer. A dropped confirmation only shows up as lag.

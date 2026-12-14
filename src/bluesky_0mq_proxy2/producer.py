@@ -177,6 +177,7 @@ class Producer:
         self._connected = False  # Every Consumer has confirmed a checkpoint
         self._warned_unknown = set()
         self._warned_duplicate = set()
+        self._warned_role = set()
         self._last_checkpoint = time.monotonic()
         # Serializes use of the PUSH socket, which also keeps seq in step with
         # the order messages are sent in.
@@ -657,6 +658,16 @@ class Producer:
                 self._warned_unknown.add(name)
                 logger.warning("Ignoring confirmations from unknown Consumer %r", name)
             return
+        optional = name in self.optional
+        if bool(ack.get("optional")) != optional and name not in self._warned_role:
+            self._warned_role.add(name)
+            logger.warning(
+                "Consumer %r is %s here but was not started as such. An optional "
+                "Consumer on the Proxy's blocking socket can hold up the RunEngine; "
+                "a required one on the other socket can miss documents.",
+                name,
+                "optional" if optional else "required",
+            )
         with self._condition:
             if counter > self._counter:
                 logger.warning("Ignoring confirmation of unsent checkpoint %d", counter)

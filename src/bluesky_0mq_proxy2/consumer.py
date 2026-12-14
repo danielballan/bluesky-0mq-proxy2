@@ -62,6 +62,11 @@ class Consumer:
         apart. Each running Consumer needs its own name.
     hwm : int, optional
         High-water mark of the SUB socket, in messages.
+    optional : bool, optional
+        Whether this Consumer is optional (named in the Producer's
+        `optional_consumers` and connected to the Proxy's second PUB
+        socket). Affects only logging: missed documents are then expected,
+        and logged at INFO rather than ERROR.
 
     Attributes
     ----------
@@ -79,10 +84,11 @@ class Consumer:
     from `bluesky_0mq_proxy2.metrics`.
     """
 
-    def __init__(self, sub_address, ack_address, name, hwm=1000):
+    def __init__(self, sub_address, ack_address, name, hwm=1000, optional=False):
         self.sub_address = sub_address
         self.ack_address = ack_address
         self.name = name
+        self.optional = optional
         self.instance = str(uuid.uuid4())
         # Per Producer (by uuid): the last seq received, how many documents it
         # had sent before the first message received here, and how many have
@@ -229,7 +235,8 @@ class Consumer:
             self._lost = 0
             self._missed_total += self._before
             if self._before:
-                logger.error(
+                logger.log(
+                    self._loss_level,
                     "Producer %s had sent %d documents before this Consumer "
                     "received anything from it",
                     producer,
@@ -242,7 +249,8 @@ class Consumer:
         if gap > 0:
             self._lost += gap
             self._missed_total += gap
-            logger.error(
+            logger.log(
+                self._loss_level,
                 "Missed %d documents from Producer %s (seq %d to %d)",
                 gap,
                 producer,
@@ -250,6 +258,11 @@ class Consumer:
                 self._last_seq + gap,
             )
         self._last_seq = max(self._last_seq, seq)
+
+    @property
+    def _loss_level(self):
+        # Expected of an optional Consumer; a fault for a required one.
+        return logging.INFO if self.optional else logging.ERROR
 
     def _confirm(self, producer, payload):
         try:
@@ -286,15 +299,21 @@ def main():
     parser = argparse.ArgumentParser(
         prog="bluesky-0mq-proxy2-consumer",
         description="Print documents received from the Proxy to stdout.",
-        epilog="Every Consumer is required. If this one stops reading, the "
-        "Proxy and then the RunEngine block. That includes stdout blocking: do "
-        "not pipe it into a pager such as less, or into anything that may "
-        "stop reading. Redirect it to a file instead.",
+        epilog="Unless --optional, this Consumer is required: if it stops "
+        "reading, the Proxy and then the RunEngine block. That includes stdout "
+        "blocking: do not pipe it into a pager such as less, or into anything "
+        "that may stop reading. Redirect it to a file instead.",
     )
     parser.add_argument(
         "--sub",
-        default="ipc:///tmp/bluesky-0mq-proxy2-out",
-        help="address of the Proxy's PUB socket (default: %(default)s)",
+        help="address of the Proxy's PUB socket (default: "
+        "ipc:///tmp/bluesky-0mq-proxy2-out, or -out-optional with --optional)",
+    )
+    parser.add_argument(
+        "--optional",
+        action="store_true",
+        help="this Consumer is optional: connect to the Proxy's PUB socket for "
+        "optional Consumers by default, and expect to miss documents when behind",
     )
     parser.add_argument(
         "--ack",
@@ -319,9 +338,12 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    if args.sub is None:
+        suffix = "-optional" if args.optional else ""
+        args.sub = f"ipc:///tmp/bluesky-0mq-proxy2-out{suffix}"
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     setup_from_env(service_name=f"bluesky-0mq-proxy2-consumer-{args.name}")
-    consumer = Consumer(args.sub, args.ack, args.name, args.hwm)
+    consumer = Consumer(args.sub, args.ack, args.name, args.hwm, optional=args.optional)
     server = metrics.serve_from_arguments(consumer, args)
     try:
         consumer.run(print_envelope)

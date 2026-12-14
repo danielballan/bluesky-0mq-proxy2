@@ -54,10 +54,17 @@ class Producer:
     queues are full, which applies backpressure to the RunEngine. While it is
     blocked, the RunEngine cannot pause or stop; `block_timeout` bounds this.
 
-    Every Consumer is required. Documents are not sent until each one has
-    confirmed a checkpoint (see `wait_for_consumers`), and a Consumer that
-    restarts, or otherwise misses documents, is reported by `flush` and
-    `losses`, since the documents are not replayed.
+    Every Consumer in `consumers` is required. Documents are not sent until
+    each one has confirmed a checkpoint (see `wait_for_consumers`), and a
+    Consumer that restarts, or otherwise misses documents, is reported by
+    `flush` and `losses`, since the documents are not replayed.
+
+    Consumers in `optional_consumers` never hold up the RunEngine: they
+    subscribe to the Proxy's second PUB socket, which drops what a full queue
+    cannot take; the first document does not wait for them; and `flush` does
+    not wait for them or raise for what they missed, unless asked to by name.
+    Their lags and losses are still tracked, logged (at INFO) and served as
+    metrics.
 
     Tracing (OpenTelemetry): each document carries the context of the span
     active when it was sent, so the Consumer's work on it joins that trace.
@@ -74,9 +81,10 @@ class Producer:
     ack_address : str
         Address to bind for checkpoint confirmations from Consumers.
     consumers : iterable of str
-        Names of the Consumers, all of which are required. A Consumer that
-        has not confirmed the latest checkpoint is lagging, even if it has
-        never connected. (Optional consumers should use Tiled's WebSockets.)
+        Names of the required Consumers. A Consumer that has not confirmed
+        the latest checkpoint is lagging, even if it has never connected.
+    optional_consumers : iterable of str, optional
+        Names of the optional Consumers (see above). By default, none.
     context : dict, optional
         Sent in every document envelope, under `"context"`, for example a
         username or access tags. Every Consumer sees it, so it is no place
@@ -115,15 +123,20 @@ class Producer:
         push_address,
         ack_address,
         consumers,
+        optional_consumers=(),
         context=None,
         checkpoint_interval=1.0,
         hwm=1000,
         warn_after=5.0,
         block_timeout=None,
     ):
-        if isinstance(consumers, str):
+        if isinstance(consumers, str) or isinstance(optional_consumers, str):
             raise TypeError("consumers must be an iterable of names, not a str")
-        self.consumers = frozenset(consumers)
+        self.required = frozenset(consumers)
+        self.optional = frozenset(optional_consumers)
+        if both := self.required & self.optional:
+            raise ValueError(f"Consumers both required and optional: {sorted(both)}")
+        self.consumers = self.required | self.optional
         if not self.consumers:
             raise ValueError("at least one Consumer is required")
         self.context = dict(context or {})
@@ -225,11 +238,12 @@ class Producer:
                 self._checkpoint_locked()
 
     def wait_for_consumers(self, timeout=None):
-        """Block until every Consumer has confirmed a checkpoint.
+        """Block until every required Consumer has confirmed a checkpoint.
 
         The first document waits for this anyway, since a Consumer that has
         not subscribed yet would miss it. Calling it beforehand fails early
-        (or not at all) rather than blocking the RunEngine.
+        (or not at all) rather than blocking the RunEngine. Optional
+        Consumers are not waited for; `flush` with their names does that.
 
         Parameters
         ----------
@@ -261,20 +275,22 @@ class Producer:
             checkpoint can itself block (backpressure) and is not covered.
         consumers : iterable of str, optional
             Names of the Consumers to wait for, a subset of those given to the
-            Producer. By default, all of them.
+            Producer. By default, the required ones.
 
         Raises
         ------
         TimeoutError
             If the Consumers did not all confirm within `timeout`.
         DataLossError
-            If any of the Consumers may have missed documents since this
-            method last reported on it. They have received everything sent
-            since, and the next call succeeds; the missed documents are gone.
+            If any of the Consumers waited for may have missed documents
+            since this method last reported on it. They have received
+            everything sent since, and the next call succeeds; the missed
+            documents are gone. Optional Consumers are waited for, and
+            raised for, only when named in `consumers`.
         ValueError
             If `consumers` names a Consumer not given to the Producer.
         """
-        names = self.consumers if consumers is None else frozenset(consumers)
+        names = self.required if consumers is None else frozenset(consumers)
         if unknown := names - self.consumers:
             raise ValueError(f"Unknown Consumers: {sorted(unknown)}")
         attributes = {"bluesky_0mq_proxy2.consumers": sorted(names)}
@@ -470,7 +486,7 @@ class Producer:
             next_warning = self.warn_after
             while True:
                 with self._condition:
-                    missing = sorted(n for n, c in self._confirmed.items() if c == 0)
+                    missing = sorted(n for n in self.required if self._confirmed[n] == 0)
                     if not missing:
                         self._connected = True
                         self._handshake_seconds = time.monotonic() - start
@@ -491,7 +507,8 @@ class Producer:
                 self._checkpoint_locked()
                 with self._condition:
                     self._condition.wait_for(
-                        lambda: all(self._confirmed.values()), HANDSHAKE_INTERVAL
+                        lambda: all(self._confirmed[n] for n in self.required),
+                        HANDSHAKE_INTERVAL,
                     )
 
     def _checkpoint_locked(self, block=True):
@@ -523,7 +540,8 @@ class Producer:
     def _prune_sent_locked(self):
         # Keep the checkpoint each Consumer last confirmed, whose seq loss
         # accounting needs, and everything after it.
-        floor = min(self._confirmed.values())
+        # An optional Consumer that never confirms must not pin the floor.
+        floor = min(self._confirmed[n] for n in self.required) if self.required else 0
         while self._sent:
             oldest = next(iter(self._sent))
             if oldest >= floor and len(self._sent) <= MAX_CHECKPOINTS_KEPT:
@@ -564,7 +582,8 @@ class Producer:
         next_warning = self.warn_after
         while True:
             elapsed = time.monotonic() - start
-            lags = self.lags()
+            # Only a required Consumer can be the cause of backpressure.
+            lags = {n: l for n, l in self.lags().items() if n in self.required}
             span.set_attribute(
                 "bluesky_0mq_proxy2.consumers_behind", sorted(n for n, l in lags.items() if l)
             )
@@ -667,4 +686,6 @@ class Producer:
     def _record_loss_locked(self, name, count, description):
         self._lost[name] += count
         self._lost_unreported[name] += count
-        logger.error("%s. They are not replayed. losses=%s", description, dict(self._lost))
+        # Expected of an optional Consumer; a fault for a required one.
+        level = logging.INFO if name in self.optional else logging.ERROR
+        logger.log(level, "%s. They are not replayed. losses=%s", description, dict(self._lost))

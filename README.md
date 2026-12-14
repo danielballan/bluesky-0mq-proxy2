@@ -117,6 +117,8 @@ CHECKPOINT message carries:
 - Proxy:
   - Binds a PULL socket to receive messages from the Producer
   - Binds a PUB socket to send messages to Consumers
+  - Binds a second PUB socket, which drops rather than blocks, for optional
+    Consumers
 
 - Producer:
   - Connects a PUSH socket to send messages to the Proxy
@@ -134,12 +136,32 @@ the Producer's PUSH socket blocks.
 
 The Producer blocks inside the RunEngine's subscription callback. While it is
 blocked, the RunEngine cannot pause, stop, or abort. Every Consumer is
-required, so a single Consumer that stops reading stalls acquisition.
+required unless declared optional (next section), so a single required
+Consumer that stops reading stalls acquisition.
 
 By default the Producer blocks for as long as it takes, logging a warning
 every few seconds. Setting `block_timeout` puts a limit on it: when the limit
 is reached, the Producer raises an exception. The RunEngine does not ignore
 exceptions from subscriptions by default, so the run fails instead of hanging.
+
+### Optional Consumers
+
+Some Consumers should never hold up acquisition: a live viewer, a debugging
+printer, an experimental writer. The Proxy has a second PUB socket for them
+(`--pub-optional`, on by default; it costs the Proxy about 15% of its
+throughput when nobody is subscribed), without NODROP: when such a Consumer's
+queue is full, the Proxy drops the message for it and moves on. The Producer
+takes their names in `optional_consumers`. It does not wait for them before
+the first document, `flush` does not wait for them or raise for what they
+missed unless asked to by name, and their losses are logged at INFO. Their
+lags and losses are tracked and served as metrics like everyone else's. Start
+such a Consumer with `bluesky-0mq-proxy2-consumer --optional`, which connects
+to the second socket.
+
+Dropping is per message, so an optional Consumer that falls behind may get an
+`event` without its `descriptor`, or a `stop` without its `start`. Its
+callback has to tolerate that; the `seq` gap tells it something was missed,
+not what.
 
 ### Observability
 

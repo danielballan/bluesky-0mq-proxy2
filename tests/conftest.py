@@ -24,6 +24,7 @@ def addrs():
     yield SimpleNamespace(
         pull=f"ipc://{directory}/pull",
         pub=f"ipc://{directory}/pub",
+        pub_optional=f"ipc://{directory}/pub-optional",
         ack=f"ipc://{directory}/ack",
     )
     shutil.rmtree(directory, ignore_errors=True)
@@ -89,9 +90,12 @@ def spawn_consumer(spawn, addrs, tmp_path):
     Output is appended, so a restarted Consumer continues the same file.
     """
 
-    def spawn_consumer(name):
+    def spawn_consumer(name, optional=False):
         path = tmp_path / f"{name}.out"
-        args = ["--sub", addrs.pub, "--ack", addrs.ack, "--name", name]
+        sub = addrs.pub_optional if optional else addrs.pub
+        args = ["--sub", sub, "--ack", addrs.ack, "--name", name]
+        if optional:
+            args.append("--optional")
         with open(path, "a") as stdout:
             return spawn("consumer", *args, stdout=stdout), path
 

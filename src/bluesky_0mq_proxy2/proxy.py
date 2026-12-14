@@ -26,6 +26,8 @@ class Proxy:
     Binds a PULL socket for the Producer and a PUB socket for Consumers. The
     PUB socket does not drop messages: when any Consumer's queue is full, the
     Proxy stops reading, and the Producer eventually blocks (backpressure).
+    A second PUB socket, for optional Consumers, drops instead, so that they
+    never hold up the RunEngine.
 
     Parameters
     ----------
@@ -40,6 +42,9 @@ class Proxy:
     linger : float, optional
         Seconds allowed at shutdown to forward messages already received and
         deliver them to Consumers. Anything left after that is discarded.
+    pub_optional_address : str, optional
+        Address to bind a second PUB socket to, for optional Consumers (see
+        `Producer`). Every message goes to both. By default, none.
 
     Examples
     --------
@@ -52,9 +57,10 @@ class Proxy:
     `MetricsServer(proxy, port=9100)` from `bluesky_0mq_proxy2.metrics`, before `start`.
     """
 
-    def __init__(self, pull_address, pub_address, hwm=1000, linger=5.0):
+    def __init__(self, pull_address, pub_address, hwm=1000, linger=5.0, pub_optional_address=None):
         self.pull_address = pull_address
         self.pub_address = pub_address
+        self.pub_optional_address = pub_optional_address
         self.hwm = hwm
         self.linger = linger
         self._ctx = zmq.Context()
@@ -76,6 +82,14 @@ class Proxy:
             self._pub.sndtimeo = SEND_TIMEOUT
             self._pub.bind(pub_address)
 
+            # For optional Consumers: a PUB that drops (the default) when a
+            # Consumer's queue is full, so sending to it never blocks.
+            self._pub_optional = None
+            if pub_optional_address is not None:
+                self._pub_optional = self._ctx.socket(zmq.PUB)
+                self._pub_optional.set_hwm(hwm)
+                self._pub_optional.bind(pub_optional_address)
+
             self._control = self._ctx.socket(zmq.PULL)
             self._control.bind(self._control_address)
         except BaseException:
@@ -89,9 +103,10 @@ class Proxy:
         started again.
         """
         logger.info(
-            "Proxy started: pull=%s pub=%s hwm=%d linger=%.1fs",
+            "Proxy started: pull=%s pub=%s pub_optional=%s hwm=%d linger=%.1fs",
             self.pull_address,
             self.pub_address,
+            self.pub_optional_address,
             self.hwm,
             self.linger,
         )
@@ -127,7 +142,7 @@ class Proxy:
                 # call) only when there are none. Check for a stop request
                 # at least every STOP_CHECK_INTERVAL messages.
                 try:
-                    self._pending = self._pull.recv_multipart(copy=False, flags=zmq.NOBLOCK)
+                    self._receive(flags=zmq.NOBLOCK)
                 except zmq.Again:
                     events = dict(poller.poll())
                     since_control_check = 0
@@ -149,6 +164,12 @@ class Proxy:
                     return
             else:
                 self._count_forwarded()
+
+    def _receive(self, flags=0):
+        """Take the next message, and send it to optional Consumers at once."""
+        self._pending = self._pull.recv_multipart(copy=False, flags=flags)
+        if self._pub_optional is not None:
+            self._pub_optional.send_multipart(self._pending, copy=False)
 
     def _count_forwarded(self):
         if self._blocked_since is not None:
@@ -217,7 +238,7 @@ class Proxy:
         try:
             while remaining_ms() and (self._pending is not None or self._pull.poll(0)):
                 if self._pending is None:
-                    self._pending = self._pull.recv_multipart(copy=False)
+                    self._receive()
                 self._pub.sndtimeo = remaining_ms()
                 self._pub.send_multipart(self._pending, copy=False)
                 self._count_forwarded()
@@ -233,6 +254,8 @@ class Proxy:
         logger.info("Forwarded %d messages received before shutdown", forwarded)
         self._pull.close(linger=0)
         self._control.close(linger=0)
+        if self._pub_optional is not None:
+            self._pub_optional.close(linger=remaining_ms())
         self._pub.close(linger=remaining_ms())
         self._ctx.term()
         logger.info("Proxy stopped")
@@ -255,6 +278,12 @@ def main():
         help="address to bind for Consumers (default: %(default)s)",
     )
     parser.add_argument(
+        "--pub-optional",
+        default="ipc:///tmp/bluesky-0mq-proxy2-out-optional",
+        help="address to bind for optional Consumers, which may miss messages "
+        "but never block (default: %(default)s)",
+    )
+    parser.add_argument(
         "--hwm",
         type=int,
         default=1000,
@@ -272,7 +301,7 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
-    proxy = Proxy(args.pull, args.pub, args.hwm, args.linger)
+    proxy = Proxy(args.pull, args.pub, args.hwm, args.linger, args.pub_optional)
     server = metrics.serve_from_arguments(proxy, args)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: proxy.stop())

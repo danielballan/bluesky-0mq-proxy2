@@ -5,7 +5,7 @@ which does nothing until the application installs a tracer provider. An
 application with its own OpenTelemetry setup needs nothing from here. For
 the command-line Consumer and the demo, `setup_from_env` installs one when
 the standard environment variable points at a collector. This requires the
-``otel`` extra (``pip install bluesky-0mq-proxy2[otel]``).
+`otel` extra (`pip install bluesky-0mq-proxy2[otel]`).
 """
 
 import logging
@@ -15,16 +15,16 @@ logger = logging.getLogger("bluesky_0mq_proxy2")
 
 
 def setup_from_env(service_name):
-    """Install a tracer provider exporting to ``OTEL_EXPORTER_OTLP_ENDPOINT``.
+    """Install a tracer provider exporting to `OTEL_EXPORTER_OTLP_ENDPOINT`.
 
     Does nothing if the variable is unset, or if a provider is already
-    installed. ``OTEL_SERVICE_NAME`` overrides ``service_name``. Sampling can
-    be configured with ``OTEL_TRACES_SAMPLER`` and ``OTEL_TRACES_SAMPLER_ARG``.
+    installed. `OTEL_SERVICE_NAME` overrides `service_name`. Sampling can
+    be configured with `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`.
 
     Parameters
     ----------
     service_name : str
-        Default ``service.name`` resource attribute, by which the traces are
+        Default `service.name` resource attribute, by which the traces are
         found in the tracing backend.
 
     Returns

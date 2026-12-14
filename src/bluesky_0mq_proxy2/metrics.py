@@ -2,7 +2,7 @@
 
 The Producer, the Proxy and the Consumer each have a `metrics` method that
 returns a list of `Metric`. `MetricsServer` serves them over HTTP at
-``/metrics``. The HTTP server is imported only when one is started.
+`/metrics`. The HTTP server is imported only when one is started.
 """
 
 import logging
@@ -19,14 +19,14 @@ Metric.__doc__ = """One metric family, as in the Prometheus text format.
 Attributes
 ----------
 name : str
-    Without the ``bluesky_0mq_proxy2_`` prefix, which `format_metrics` adds.
+    Without the `bluesky_0mq_proxy2_` prefix, which `format_metrics` adds.
 kind : str
-    ``"gauge"``, ``"counter"`` or ``"histogram"``.
+    `"gauge"`, `"counter"` or `"histogram"`.
 help : str
     One line describing the metric.
 samples : list of (suffix, labels, value)
-    ``suffix`` is ``""`` for a plain sample, or ``"_bucket"``, ``"_sum"`` or
-    ``"_count"`` for a histogram (see `histogram_samples`); ``labels`` is a
+    `suffix` is `""` for a plain sample, or `"_bucket"`, `"_sum"` or
+    `"_count"` for a histogram (see `histogram_samples`); `labels` is a
     dict.
 """
 
@@ -38,9 +38,9 @@ def histogram_samples(bounds, counts, total):
     ----------
     bounds : sequence of float
         Upper bounds of the buckets, ascending. The last bucket, up to
-        ``+Inf``, is implied.
+        `+Inf`, is implied.
     counts : sequence of int
-        Observations in each bucket, one more than ``bounds``.
+        Observations in each bucket, one more than `bounds`.
     total : float
         Sum of all observations.
     """
@@ -55,12 +55,12 @@ def histogram_samples(bounds, counts, total):
 
 
 def format_metrics(source):
-    """Return ``source.metrics()`` in the Prometheus text exposition format.
+    """Return `source.metrics()` in the Prometheus text exposition format.
 
     Parameters
     ----------
     source : Producer, Proxy or Consumer
-        Anything with a ``metrics`` method returning a list of `Metric`.
+        Anything with a `metrics` method returning a list of `Metric`.
     """
     lines = []
     for metric in source.metrics():
@@ -73,15 +73,15 @@ def format_metrics(source):
 
 
 class MetricsServer:
-    """Serve a component's metrics over HTTP at ``/metrics``, in a background thread.
+    """Serve a component's metrics over HTTP at `/metrics`, in a background thread.
 
     Parameters
     ----------
     source : Producer, Proxy or Consumer
-        Anything with a ``metrics`` method returning a list of `Metric`.
+        Anything with a `metrics` method returning a list of `Metric`.
     host : str, optional
         Address to listen on. Only this host can connect by default; use
-        ``"0.0.0.0"`` for Prometheus on another host, which also needs the
+        `"0.0.0.0"` for Prometheus on another host, which also needs the
         port opened in the host firewall.
     port : int, optional
         Port to listen on. By default, a free port is chosen.
@@ -129,7 +129,7 @@ class MetricsServer:
 
 
 def add_arguments(parser):
-    """Add ``--metrics-port`` and ``--metrics-host`` to an argument parser."""
+    """Add `--metrics-port` and `--metrics-host` to an argument parser."""
     parser.add_argument(
         "--metrics-port",
         type=int,
@@ -143,7 +143,7 @@ def add_arguments(parser):
 
 
 def serve_from_arguments(source, args):
-    """Start a `MetricsServer` if ``--metrics-port`` was given. Returns it or None."""
+    """Start a `MetricsServer` if `--metrics-port` was given. Returns it or None."""
     if args.metrics_port is None:
         return None
     return MetricsServer(source, args.metrics_host, args.metrics_port)

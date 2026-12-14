@@ -16,7 +16,7 @@ from bluesky_0mq_proxy2.producer import BlockedError
 
 
 def scrape(source):
-    """Return ``source``'s metrics as {(name, labels): value}, via a server."""
+    """Return `source`'s metrics as {(name, labels): value}, via a server."""
     server = MetricsServer(source)
     url = f"http://127.0.0.1:{server.port}"
     try:

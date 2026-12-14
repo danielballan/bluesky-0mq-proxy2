@@ -1,28 +1,28 @@
 """A Consumer that receives documents from the Proxy and confirms checkpoints.
 
 Messages from the Producer, via the Proxy, have three frames: a kind, a JSON
-header and a JSON payload.
+header, and a JSON payload.
 
-- ``[b"document", header, {"name": ..., "doc": ..., "context": {...}}]``
-- ``[b"checkpoint", header, {"counter": ...}]``
+- `[b"document", header, {"name": ..., "doc": ..., "context": {...}}]`
+- `[b"checkpoint", header, {"counter": ...}]`
 
-The header is ``{"uuid": ..., "seq": ...}``: an id unique to the Producer
+The header is `{"uuid": ..., "seq": ...}`: an id unique to the Producer
 process, and the number of documents it has sent so far, counting this one
-if it is a document. A gap in ``seq`` means documents were lost in transit.
+if it is a document. A gap in `seq` means documents were lost in transit.
 When a trace is active in the Producer, the header also carries its W3C
-``traceparent`` (and ``tracestate``), so that the span the Consumer opens
+`traceparent` (and `tracestate`), so that the span the Consumer opens
 for the document belongs to that trace.
 
-The Consumer confirms a checkpoint by sending ``[b"checkpoint", payload]`` to
+The Consumer confirms a checkpoint by sending `[b"checkpoint", payload]` to
 the Producer, where the payload is JSON with:
 
-- ``uuid`` and ``counter``: echoed from the checkpoint
-- ``consumer``: this Consumer's name
-- ``instance``: an id unique to this Consumer process, so that the Producer
+- `uuid` and `counter`: echoed from the checkpoint
+- `consumer`: this Consumer's name
+- `instance`: an id unique to this Consumer process, so that the Producer
   can tell a restarted Consumer from one that kept running
-- ``before``: how many documents the Producer had sent before this instance
+- `before`: how many documents the Producer had sent before this instance
   received anything from it
-- ``lost``: how many documents this instance has seen skipped since then
+- `lost`: how many documents this instance has seen skipped since then
 """
 
 import argparse
@@ -75,7 +75,7 @@ class Consumer:
 
     To embed a Consumer in a larger program, run it in a thread and call
     `stop` from another. Serve its metrics (documents processed, callback
-    durations) to Prometheus with ``MetricsServer(consumer, port=9100)``
+    durations) to Prometheus with `MetricsServer(consumer, port=9100)`
     from `bluesky_0mq_proxy2.metrics`.
     """
 
@@ -106,14 +106,14 @@ class Consumer:
         self._ack.connect(ack_address)
 
     def run(self, callback):
-        """Pass each document envelope to ``callback`` until `stop` or Ctrl+C.
+        """Pass each document envelope to `callback` until `stop` or Ctrl+C.
 
-        A checkpoint is confirmed once ``callback`` has returned for every
+        A checkpoint is confirmed once `callback` has returned for every
         document before it, so the Producer takes a confirmation to mean that
-        those documents have been processed. A ``callback`` that only queues
+        those documents have been processed. A `callback` that only queues
         the document for another thread confirms more than has happened.
 
-        Each call runs in a span named ``bluesky_0mq_proxy2.consume``,
+        Each call runs in a span named `bluesky_0mq_proxy2.consume`,
         a child of the span that was active in the Producer when the document
         was sent, if any. Returns once stopped; the sockets are then closed
         and the Consumer cannot be run again.
@@ -121,8 +121,8 @@ class Consumer:
         Parameters
         ----------
         callback : callable
-            Called with each envelope, a dict with keys ``"name"``, ``"doc"``
-            and ``"context"`` (whatever the Producer was given, possibly empty).
+            Called with each envelope, a dict with keys `"name"`, `"doc"`
+            and `"context"` (whatever the Producer was given, possibly empty).
         """
         logger.info(
             "Consumer %r started: sub=%s ack=%s instance=%s",
@@ -220,7 +220,7 @@ class Consumer:
         ]
 
     def _track(self, producer, seq, is_document):
-        """Count documents skipped, by ``seq``, per Producer."""
+        """Count documents skipped, by `seq`, per Producer."""
         if producer != self._producer:
             # The first message from this Producer, which may have restarted.
             self._producer = producer

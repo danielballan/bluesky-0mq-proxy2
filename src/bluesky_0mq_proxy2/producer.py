@@ -26,7 +26,7 @@ HANDSHAKE_INTERVAL = 0.2
 
 
 class BlockedError(TimeoutError):
-    """The Producer was blocked for longer than its ``block_timeout``."""
+    """The Producer was blocked for longer than its `block_timeout`."""
 
 
 class DataLossError(RuntimeError):
@@ -52,7 +52,7 @@ class Producer:
 
     Subscribe an instance to the RunEngine. Sending blocks when the Proxy's
     queues are full, which applies backpressure to the RunEngine. While it is
-    blocked, the RunEngine cannot pause or stop; ``block_timeout`` bounds this.
+    blocked, the RunEngine cannot pause or stop; `block_timeout` bounds this.
 
     Every Consumer is required. Documents are not sent until each one has
     confirmed a checkpoint (see `wait_for_consumers`), and a Consumer that
@@ -62,9 +62,9 @@ class Producer:
     Tracing (OpenTelemetry): each document carries the context of the span
     active when it was sent, so the Consumer's work on it joins that trace.
     `flush`, waiting for Consumers to connect, and any time a send is
-    blocked by backpressure are spans, named ``bluesky_0mq_proxy2.flush``,
-    ``bluesky_0mq_proxy2.wait_for_consumers`` and
-    ``bluesky_0mq_proxy2.blocked``. Nothing is exported unless the
+    blocked by backpressure are spans, named `bluesky_0mq_proxy2.flush`,
+    `bluesky_0mq_proxy2.wait_for_consumers` and
+    `bluesky_0mq_proxy2.blocked`. Nothing is exported unless the
     application configures a tracer provider.
 
     Parameters
@@ -78,17 +78,17 @@ class Producer:
         has not confirmed the latest checkpoint is lagging, even if it has
         never connected. (Optional consumers should use Tiled's WebSockets.)
     context : dict, optional
-        Sent in every document envelope, under ``"context"``, for example a
+        Sent in every document envelope, under `"context"`, for example a
         username or access tags. Every Consumer sees it, so it is no place
         for a secret.
     checkpoint_interval : float, optional
         Seconds between periodic checkpoints, sent along with documents and
         also while idle, so that `lags` stays current between runs. A
-        checkpoint is always sent after a ``stop`` document.
+        checkpoint is always sent after a `stop` document.
     hwm : int, optional
         High-water mark of the PUSH socket, in messages.
     warn_after : float, optional
-        Log a warning every ``warn_after`` seconds while sending or `flush`
+        Log a warning every `warn_after` seconds while sending or `flush`
         is blocked. Both still block until they succeed (or time out).
     block_timeout : float, optional
         Seconds a send may block, on backpressure or waiting for Consumers,
@@ -197,7 +197,7 @@ class Producer:
         Raises
         ------
         BlockedError
-            If blocked for longer than ``block_timeout``.
+            If blocked for longer than `block_timeout`.
         RuntimeError
             If `close` is called while blocked.
         """
@@ -235,12 +235,12 @@ class Producer:
         ----------
         timeout : float, optional
             Seconds to wait. By default, wait forever, logging a warning
-            every ``warn_after`` seconds.
+            every `warn_after` seconds.
 
         Raises
         ------
         BlockedError
-            If the Consumers did not all confirm within ``timeout``.
+            If the Consumers did not all confirm within `timeout`.
         """
         with self._push_lock:
             self._wait_for_consumers_locked(timeout)
@@ -257,7 +257,7 @@ class Producer:
         ----------
         timeout : float, optional
             Seconds to wait for confirmations. By default, wait forever,
-            logging a warning every ``warn_after`` seconds. Sending the
+            logging a warning every `warn_after` seconds. Sending the
             checkpoint can itself block (backpressure) and is not covered.
         consumers : iterable of str, optional
             Names of the Consumers to wait for, a subset of those given to the
@@ -266,13 +266,13 @@ class Producer:
         Raises
         ------
         TimeoutError
-            If the Consumers did not all confirm within ``timeout``.
+            If the Consumers did not all confirm within `timeout`.
         DataLossError
             If any of the Consumers may have missed documents since this
             method last reported on it. They have received everything sent
             since, and the next call succeeds; the missed documents are gone.
         ValueError
-            If ``consumers`` names a Consumer not given to the Producer.
+            If `consumers` names a Consumer not given to the Producer.
         """
         names = self.consumers if consumers is None else frozenset(consumers)
         if unknown := names - self.consumers:
@@ -443,7 +443,7 @@ class Producer:
             ]
 
     def close(self, linger=5.0):
-        """Stop, allowing ``linger`` seconds to send documents still queued.
+        """Stop, allowing `linger` seconds to send documents still queued.
 
         A send blocked by backpressure gives up, raising `RuntimeError` in
         the thread sending, rather than delaying this.
@@ -531,7 +531,7 @@ class Producer:
             del self._sent[oldest]
 
     def _seq_at_locked(self, counter):
-        """Return the number of documents sent before checkpoint ``counter``."""
+        """Return the number of documents sent before checkpoint `counter`."""
         if counter == 0:
             return 0
         if counter in self._sent:

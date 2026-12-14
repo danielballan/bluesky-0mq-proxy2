@@ -33,8 +33,8 @@ def receive_ack(ack, timeout=5000):
 def wired(start_proxy, spawn_consumer, ctx, addrs):
     """A Proxy, a Consumer named printer, and sockets standing in for a Producer.
 
-    Returns a namespace with the Consumer ``process`` and ``output`` path, the
-    ``push`` and ``ack`` sockets, and the Consumer's ``first`` confirmation.
+    Returns a namespace with the Consumer `process` and `output` path, the
+    `push` and `ack` sockets, and the Consumer's `first` confirmation.
     """
     start_proxy()
     process, output = spawn_consumer("printer")

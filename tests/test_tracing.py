@@ -31,7 +31,7 @@ def spans():
 
 @pytest.fixture
 def run_consumer(addrs):
-    """Run a Consumer in a thread; ``callback`` is called with each envelope."""
+    """Run a Consumer in a thread; `callback` is called with each envelope."""
     consumers = []
 
     def run_consumer(name, callback, hwm=1000):

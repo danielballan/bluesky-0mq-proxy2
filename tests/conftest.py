@@ -60,7 +60,7 @@ def start_proxy(addrs):
 
 @pytest.fixture
 def spawn():
-    """Run ``python -m bluesky_0mq_proxy2.<module>``; clean up afterwards."""
+    """Run `python -m bluesky_0mq_proxy2.<module>`; clean up afterwards."""
     procs = []
 
     def spawn(module, *args, stdout=subprocess.DEVNULL):
@@ -116,7 +116,7 @@ def make_producer(addrs):
 def pipeline(start_proxy, spawn_consumer, make_producer):
     """Start a Proxy, Consumers, and a Producer that has heard from them all.
 
-    Returns a namespace with ``producer`` and ``consumers``, a dict of
+    Returns a namespace with `producer` and `consumers`, a dict of
     name -> (process, output path).
     """
 
@@ -133,14 +133,14 @@ def pipeline(start_proxy, spawn_consumer, make_producer):
 def caught_up(producer, limit=0.5):
     """Whether every Consumer has confirmed all but the newest checkpoint.
 
-    Idle checkpoints go out every ``checkpoint_interval``, so right after a
+    Idle checkpoints go out every `checkpoint_interval`, so right after a
     flush a Consumer's lag is small, not exactly zero.
     """
     return all(lag < limit for lag in producer.lags().values())
 
 
 class Runner(threading.Thread):
-    """Run ``target`` in a thread, keeping the exception it raises, if any."""
+    """Run `target` in a thread, keeping the exception it raises, if any."""
 
     def __init__(self, target, *args):
         super().__init__(target=self._run, args=(target, *args), daemon=True)

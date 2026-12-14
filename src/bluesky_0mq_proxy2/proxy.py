@@ -31,27 +31,25 @@ class Proxy:
     ----------
     pull_address : str
         Address to bind the PULL socket to, for the Producer, such as
-        ``"ipc:///tmp/bluesky-0mq-proxy2-in"``.
+        `"ipc:///tmp/bluesky-0mq-proxy2-in"`.
     pub_address : str
         Address to bind the PUB socket to, for Consumers.
     hwm : int, optional
-        High-water mark, in messages, of each socket. Messages are also
-        buffered elsewhere (other sockets, the kernel), so this does not bound
-        the total number held.
+        High-water mark, in messages, of each socket. Messages are also buffered
+        elsewhere (other sockets, the kernel), so this does not bound the total number held.
     linger : float, optional
         Seconds allowed at shutdown to forward messages already received and
         deliver them to Consumers. Anything left after that is discarded.
 
     Examples
     --------
-    Run until another thread calls ``proxy.stop()``.
+    Run until another thread calls `proxy.stop()`.
 
     >>> proxy = Proxy("ipc:///tmp/in", "ipc:///tmp/out")
     >>> proxy.start()  # blocks
 
     Serve its metrics (messages forwarded, time blocked) to Prometheus with
-    ``MetricsServer(proxy, port=9100)`` from `bluesky_0mq_proxy2.metrics`,
-    before `start`.
+    `MetricsServer(proxy, port=9100)` from `bluesky_0mq_proxy2.metrics`, before `start`.
     """
 
     def __init__(self, pull_address, pub_address, hwm=1000, linger=5.0):
@@ -205,7 +203,7 @@ class Proxy:
     def _shutdown(self):
         """Forward what the Producer already sent, then close everything.
 
-        Consumers have until ``linger`` seconds from now to receive it, so a
+        Consumers have until `linger` seconds from now to receive it, so a
         stalled Consumer cannot hang shutdown.
         """
         logger.info("Proxy shutting down")

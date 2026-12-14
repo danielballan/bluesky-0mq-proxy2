@@ -120,14 +120,17 @@ class Proxy:
 
         Returns at once, without waiting for shutdown to finish. Safe to call
         from a signal handler or from another thread, and while a Consumer
-        is stalled. Does nothing once the Proxy has stopped.
+        is stalled. Does nothing once the Proxy is shutting down.
         """
-        if self._ctx.closed:
-            return
-        sock = self._ctx.socket(zmq.PUSH)
-        sock.connect(self._control_address)
-        sock.send(b"TERMINATE")
-        sock.close()
+        try:
+            with self._ctx.socket(zmq.PUSH) as sock:
+                # Never hold up the context's termination. Over inproc, the
+                # message is in the control socket's queue once sent.
+                sock.linger = 0
+                sock.connect(self._control_address)
+                sock.send(b"TERMINATE", zmq.NOBLOCK)
+        except zmq.ZMQError:
+            pass  # The context is terminating or terminated.
 
     def _forward(self):
         # Not zmq.proxy_steerable: with NODROP, its send to a stalled

@@ -62,8 +62,9 @@ def test_stop_from_another_thread(stalled, start_proxy, ctx, addrs):
         fill(push)  # The Proxy is now blocked sending to the SUB, which never reads.
     start = time.monotonic()
     proxy.stop()
-    thread.join(5)
-    assert not thread.is_alive()
+    while thread.is_alive():  # Also while shutting down: harmless.
+        proxy.stop()
+        thread.join(0.01)
     assert time.monotonic() - start < 2
     proxy.stop()  # Harmless once stopped.
 

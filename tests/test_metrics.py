@@ -68,8 +68,8 @@ def test_producer_metrics(start_proxy, spawn_consumer, make_producer):
     a, w = (("consumer", "a"),), (("consumer", weird),)
     assert m[(P + "consumer_lag_seconds", w)] > 0.5
     assert m[(P + "consumer_confirmed_checkpoint", w)] < producer.checkpoints_sent
-    # The document that raised, and possibly the checkpoint flush sent.
-    assert 1 <= m[(P + "blocked_total", ())] <= 2
+    # Short blocks while the queues filled up, then the one that raised.
+    assert m[(P + "blocked_total", ())] >= 1
     assert 0.9 < m[(P + "blocked_seconds_total", ())] < 5
     assert m[(P + "flush_total", ())] == 2
     assert 0.5 < m[(P + "flush_seconds_total", ())] < 3

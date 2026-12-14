@@ -5,6 +5,7 @@ See `bluesky_0mq_proxy2.consumer` for the message format.
 
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -23,6 +24,9 @@ tracer = trace.get_tracer("bluesky_0mq_proxy2")
 MAX_CHECKPOINTS_KEPT = 10_000
 # Seconds between checkpoints sent to find Consumers not yet subscribed.
 HANDSHAKE_INTERVAL = 0.2
+# Seconds each attempt to send may block, so that a blocked send notices
+# close() promptly.
+MAX_SEND_WAIT = 1.0
 
 
 class BlockedError(TimeoutError):
@@ -188,12 +192,6 @@ class Producer:
         try:
             self._push = self._ctx.socket(zmq.PUSH)
             self._push.set_hwm(hwm)
-            # Each attempt to send is short, so that a blocked send notices
-            # close() and block_timeout promptly.
-            timeouts = [1.0, warn_after]
-            if block_timeout is not None:
-                timeouts.append(block_timeout)
-            self._push.sndtimeo = int(min(timeouts) * 1000)
             self._push.connect(push_address)
             self._ack = self._ctx.socket(zmq.PULL)
             self._ack.bind(ack_address)
@@ -569,7 +567,7 @@ class Producer:
         if self._stopping.is_set():
             raise RuntimeError("Producer closed while sending")
         try:
-            self._push.send_multipart(frames)
+            self._push.send_multipart(frames, flags=zmq.NOBLOCK)
         except zmq.Again:
             pass
         else:
@@ -609,6 +607,10 @@ class Producer:
                     lags,
                 )
                 next_warning += self.warn_after
+            wait = min(MAX_SEND_WAIT, next_warning - elapsed)
+            if self.block_timeout is not None:
+                wait = min(wait, self.block_timeout - elapsed)
+            self._push.sndtimeo = math.ceil(wait * 1000)
             try:
                 self._push.send_multipart(frames)
                 return

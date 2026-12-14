@@ -82,9 +82,9 @@ def test_blocked_send_is_a_span(start_proxy, run_consumer, make_producer, spans)
         for i in range(10_000):
             producer("event", {"seq_num": i})
     release.set()
-    (blocked,) = spans("blocked")
+    blocked = spans("blocked")[-1]  # Short blocks before it went through.
     assert blocked.attributes["bluesky_0mq_proxy2.consumers_behind"] == ("a",)
-    assert blocked.end_time - blocked.start_time >= 0.9e9  # ns
+    assert 0.9e9 <= blocked.end_time - blocked.start_time < 1.3e9  # ns: block_timeout
     assert blocked.status.status_code == trace.StatusCode.ERROR
     assert blocked.events[0].name == "exception"
 

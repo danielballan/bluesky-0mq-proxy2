@@ -244,8 +244,7 @@ bluesky and ophyd do). The spans, all named `bluesky_0mq_proxy2.<what>`:
 - `wait_for_consumers`, in the Producer, for as long as the first document
   waits for the Consumers to connect.
 - `blocked`, in the Producer, for as long as a send is blocked by
-  backpressure, with the lagging Consumers as an attribute. The span starts
-  when the first attempt to send fails, so it is a second or so short.
+  backpressure, with the lagging Consumers as an attribute.
 - `consume`, in the Consumer, around the callback for each document, with
   the document name and the Consumer name as attributes.
 

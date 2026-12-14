@@ -17,8 +17,9 @@ from bluesky_0mq_proxy2.producer import BlockedError, DataLossError, Producer
         ({"consumers": "a"}, TypeError),
         ({"optional_consumers": ["a"]}, ValueError),
         ({"block_timeout": 0}, ValueError),
+        ({"max_lag": 0}, ValueError),
     ],
-    ids=["no-consumers", "consumers-str", "both-kinds", "block_timeout-zero"],
+    ids=["no-consumers", "consumers-str", "both-kinds", "block_timeout-zero", "max_lag-zero"],
 )
 def test_invalid_arguments(addrs, kwargs, error):
     kwargs = {"consumers": ["a"], **kwargs}
@@ -67,17 +68,31 @@ def test_flush_lags_and_backpressure(pipeline):
         assert lines[1] == 'event: {"seq_num": 1, "data": {"x": 0.0, "img": [[0.0, 0.0], [0.0, 0.0]]}}'
 
 
-@pytest.mark.parametrize("missing", ["proxy", "consumer"])
+@pytest.mark.parametrize("missing", ["proxy", "consumer", "dead-consumer"])
 def test_blocks_until_ready(missing, start_proxy, spawn_consumer, make_producer, caplog):
-    """The first document waits, with warnings, for the Proxy and every Consumer."""
-    if missing == "consumer":
+    """The first document waits, with warnings, for the Proxy and every Consumer.
+
+    With `max_lag`, any document waits for a Consumer that died, rather than
+    going to nobody.
+    """
+    if missing != "proxy":
         start_proxy()
     # hwm=1: without a Proxy, the first handshake checkpoint fills the queue.
-    producer = make_producer(["a"], hwm=1, warn_after=0.2)
+    producer = make_producer(["a"], hwm=1, warn_after=0.2, checkpoint_interval=0.1, max_lag=0.5)
+    if missing == "dead-consumer":
+        consumer, _ = spawn_consumer("a")
+        producer.wait_for_consumers(timeout=10)
+        consumer.kill()
+        consumer.wait(10)
+        time.sleep(1)  # Lagging by more than max_lag.
     sender = Runner(run, producer, 2)
     sender.join(1)
     assert sender.is_alive()
-    warning = {"proxy": "Blocked sending to the Proxy", "consumer": "to connect: ['a']"}
+    warning = {
+        "proxy": "Blocked sending to the Proxy",
+        "consumer": "to connect: ['a']",
+        "dead-consumer": "to catch up: ['a']",
+    }
     assert warning[missing] in caplog.text
 
     # Once everything is up, the documents go out and all arrive.

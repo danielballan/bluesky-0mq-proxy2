@@ -22,8 +22,9 @@ tracer = trace.get_tracer("bluesky_0mq_proxy2")
 # Bound on the checkpoints remembered while a Consumer is not confirming. Only
 # those still queued for a slow Consumer are needed, far fewer than this.
 MAX_CHECKPOINTS_KEPT = 10_000
-# Seconds between checkpoints sent to find Consumers not yet subscribed.
-HANDSHAKE_INTERVAL = 0.2
+# Seconds between checkpoints sent while waiting for Consumers to connect or
+# catch up.
+WAIT_INTERVAL = 0.2
 # Seconds each attempt to send may block, so that a blocked send notices
 # close() promptly.
 MAX_SEND_WAIT = 1.0
@@ -72,11 +73,11 @@ class Producer:
 
     Tracing (OpenTelemetry): each document carries the context of the span
     active when it was sent, so the Consumer's work on it joins that trace.
-    `flush`, waiting for Consumers to connect, and any time a send is
-    blocked by backpressure are spans, named `bluesky_0mq_proxy2.flush`,
-    `bluesky_0mq_proxy2.wait_for_consumers` and
-    `bluesky_0mq_proxy2.blocked`. Nothing is exported unless the
-    application configures a tracer provider.
+    `flush`, waiting for Consumers to connect or (`max_lag`) catch up, and
+    any time a send is blocked by backpressure are spans, named
+    `bluesky_0mq_proxy2.flush`, `bluesky_0mq_proxy2.wait_for_consumers`,
+    `bluesky_0mq_proxy2.catch_up` and `bluesky_0mq_proxy2.blocked`. Nothing
+    is exported unless the application configures a tracer provider.
 
     Parameters
     ----------
@@ -107,6 +108,12 @@ class Producer:
         before raising `BlockedError`. By default, block indefinitely. With
         the RunEngine's default of not ignoring callback exceptions, raising
         fails the run instead of hanging it.
+    max_lag : float, optional
+        Seconds a required Consumer may lag (see `lags`) before sending
+        blocks until it catches up, as under backpressure and subject to
+        `block_timeout`. Without it, a Consumer that dies does not hold up
+        the RunEngine, which runs on without it; the loss is reported only
+        by the `flush` after it restarts. By default, no limit.
 
     Examples
     --------
@@ -133,6 +140,7 @@ class Producer:
         hwm=1000,
         warn_after=5.0,
         block_timeout=None,
+        max_lag=None,
     ):
         if isinstance(consumers, str) or isinstance(optional_consumers, str):
             raise TypeError("consumers must be an iterable of names, not a str")
@@ -144,11 +152,13 @@ class Producer:
         if not self.consumers:
             raise ValueError("at least one Consumer is required")
         self.context = dict(context or {})
-        if block_timeout is not None and block_timeout <= 0:
-            raise ValueError("block_timeout must be positive or None")
+        for option, value in [("block_timeout", block_timeout), ("max_lag", max_lag)]:
+            if value is not None and value <= 0:
+                raise ValueError(f"{option} must be positive or None")
         self.checkpoint_interval = checkpoint_interval
         self.warn_after = warn_after
         self.block_timeout = block_timeout
+        self.max_lag = max_lag
         self.uuid = str(uuid.uuid4())
 
         # The counters and per-Consumer state below are guarded by _condition,
@@ -206,8 +216,9 @@ class Producer:
     def __call__(self, name, doc):
         """Send a document.
 
-        Blocks while the Proxy's queues are full and, before the first
-        document, until every Consumer has confirmed a checkpoint.
+        Blocks while the Proxy's queues are full, before the first document
+        until every required Consumer has confirmed a checkpoint, and while
+        one lags by more than `max_lag`.
 
         Raises
         ------
@@ -220,6 +231,10 @@ class Producer:
         payload = safe_json_dump(envelope)
         with self._push_lock:
             self._wait_for_consumers_locked(self.block_timeout)
+            if self.max_lag is not None:
+                self._wait_locked(
+                    "catch_up", "to catch up", self._too_far_behind_locked, self.block_timeout
+                )
             with self._condition:
                 self._seq += 1
                 seq = self._seq
@@ -485,35 +500,52 @@ class Producer:
     def _wait_for_consumers_locked(self, timeout):
         if self._connected:
             return
-        with tracer.start_as_current_span("bluesky_0mq_proxy2.wait_for_consumers") as span:
+        seconds = self._wait_locked(
+            "wait_for_consumers",
+            "to connect",
+            lambda: sorted(n for n in self.required if not self._confirmed[n]),
+            timeout,
+        )
+        with self._condition:
+            self._connected = True
+            self._handshake_seconds = seconds
+
+    def _too_far_behind_locked(self):
+        lags = self._lags_locked()
+        return sorted(n for n in self.required if lags[n] > self.max_lag)
+
+    def _wait_locked(self, span_name, description, behind, timeout):
+        """Send checkpoints until `behind()` returns no Consumer names.
+
+        `behind` is called with `_condition` held. Returns the seconds waited.
+        """
+        with self._condition:
+            names = behind()
+        if not names:
+            return 0.0
+        with tracer.start_as_current_span(f"bluesky_0mq_proxy2.{span_name}") as span:
             start = time.monotonic()
             next_warning = self.warn_after
-            while True:
-                with self._condition:
-                    missing = sorted(n for n in self.required if self._confirmed[n] == 0)
-                    if not missing:
-                        self._connected = True
-                        self._handshake_seconds = time.monotonic() - start
-                        return
-                span.set_attribute("bluesky_0mq_proxy2.consumers_behind", missing)
+            while names:
+                span.set_attribute("bluesky_0mq_proxy2.consumers_behind", names)
                 elapsed = time.monotonic() - start
                 if timeout is not None and elapsed >= timeout:
                     raise BlockedError(
-                        f"Consumers have not connected after {elapsed:.0f}s: {missing}"
+                        f"Waited {elapsed:.0f}s for Consumers {description}: {names}"
                     )
                 if elapsed >= next_warning:
                     logger.warning(
-                        "Waited %.0fs for Consumers to connect: %s", elapsed, missing
+                        "Waited %.0fs for Consumers %s: %s", elapsed, description, names
                     )
                     next_warning += self.warn_after
-                # A checkpoint reaches only the Consumers subscribed by then, so
-                # keep sending them.
+                # A checkpoint reaches only the Consumers subscribed by then,
+                # and one that restarted needs a new one to confirm, so keep
+                # sending them.
                 self._checkpoint_locked()
                 with self._condition:
-                    self._condition.wait_for(
-                        lambda: all(self._confirmed[n] for n in self.required),
-                        HANDSHAKE_INTERVAL,
-                    )
+                    self._condition.wait_for(lambda: not behind(), WAIT_INTERVAL)
+                    names = behind()
+            return time.monotonic() - start
 
     def _checkpoint_locked(self, block=True):
         with self._condition:

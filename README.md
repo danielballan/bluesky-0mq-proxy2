@@ -141,6 +141,13 @@ blocked, the RunEngine cannot pause, stop, or abort. Every Consumer is
 required unless declared optional (next section), so a single required
 Consumer that stops reading stalls acquisition.
 
+A required Consumer that dies, on the other hand, holds nothing up: the Proxy
+forgets it, and documents go on without it. The loss is reported (see "Loss
+detection"), but only by the `flush` after the Consumer comes back. Setting
+`max_lag` makes the Producer block when a required Consumer lags by more than
+that many seconds, as it would for one that stopped reading, so that the
+documents wait for the Consumer to restart instead.
+
 By default the Producer blocks for as long as it takes, logging a warning
 every few seconds. Setting `block_timeout` puts a limit on it: when the limit
 is reached, the Producer raises an exception. The RunEngine does not ignore
@@ -247,6 +254,8 @@ bluesky and ophyd do). The spans, all named `bluesky_0mq_proxy2.<what>`:
 - `flush`, in the Producer, for as long as `flush` waits.
 - `wait_for_consumers`, in the Producer, for as long as the first document
   waits for the Consumers to connect.
+- `catch_up`, in the Producer, for as long as a document waits for a
+  Consumer lagging by more than `max_lag`.
 - `blocked`, in the Producer, for as long as a send is blocked by
   backpressure, with the lagging Consumers as an attribute.
 - `consume`, in the Consumer, around the callback for each document, with

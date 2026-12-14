@@ -67,16 +67,30 @@ def test_stalled_optional_consumer_loses_documents_instead_of_blocking(
     assert len(viewer_out.read_text().splitlines()) == 5 + 2002 - lost
 
 
-def test_required_consumer_still_raises(start_proxy, spawn_consumer, make_producer, addrs):
-    """Sanity: with an optional one alongside, the required one is as strict as before."""
+@pytest.mark.parametrize("dead", ["writer", "viewer"])
+def test_restarted_consumer_is_accounted_for_exactly(
+    dead, start_proxy, spawn_consumer, make_producer, addrs
+):
+    """Each Consumer's lag and losses are its own, whether required or optional."""
     start_proxy(pub_optional_address=addrs.pub_optional)
-    writer, _ = spawn_consumer("writer")
-    spawn_consumer("viewer", optional=True)
+    procs = {"writer": spawn_consumer("writer")[0], "viewer": spawn_consumer("viewer", True)[0]}
     producer = make_producer(["writer"], optional_consumers=["viewer"], checkpoint_interval=0.1)
     producer.wait_for_consumers(timeout=10)
-    writer.kill()
-    writer.wait(10)
-    run(producer, 1)
-    spawn_consumer("writer")
-    with pytest.raises(DataLossError, match="'writer'"):
-        producer.flush(timeout=10)
+    producer.flush(timeout=10, consumers=["writer", "viewer"])
+    (alive,) = {"writer", "viewer"} - {dead}
+
+    procs[dead].kill()
+    procs[dead].wait(10)
+    died = time.monotonic()
+    run(producer, 98)  # 100 documents, which the other one confirms.
+    time.sleep(1)
+    producer.flush(timeout=5, consumers=[alive])
+    lags = producer.lags()
+    assert lags[dead] >= time.monotonic() - died - 0.2
+    assert lags[alive] < 0.5
+
+    spawn_consumer(dead, optional=dead == "viewer")
+    with pytest.raises(DataLossError) as info:
+        producer.flush(timeout=10, consumers=[dead])
+    assert info.value.losses == {dead: 100}
+    assert producer.losses()[alive] == 0

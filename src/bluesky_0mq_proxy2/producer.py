@@ -18,9 +18,9 @@ from .serialization import safe_json_dump
 logger = logging.getLogger("bluesky_0mq_proxy2")
 tracer = trace.get_tracer("bluesky_0mq_proxy2")
 
-# Bound on the checkpoints remembered for lags() and loss accounting while a
-# Consumer is not confirming.
-MAX_CHECKPOINTS_KEPT = 100_000
+# Bound on the checkpoints remembered while a Consumer is not confirming. Only
+# those still queued for a slow Consumer are needed, far fewer than this.
+MAX_CHECKPOINTS_KEPT = 10_000
 # Seconds between checkpoints sent to find Consumers not yet subscribed.
 HANDSHAKE_INTERVAL = 0.2
 
@@ -160,8 +160,12 @@ class Producer:
         self._flush_seconds = 0.0
         self._handshake_seconds = 0.0  # Time the first document waited for Consumers
         self._sent = {}  # Checkpoint counter -> (monotonic time sent, seq)
-        # Consumer name -> last confirmed counter (0: none yet)
+        # Consumer name -> last confirmed counter (0: none yet), and seq then
         self._confirmed = dict.fromkeys(self.consumers, 0)
+        self._confirmed_seq = dict.fromkeys(self.consumers, 0)
+        # Consumer name -> monotonic time the first checkpoint it has not
+        # confirmed was sent (None: up to date)
+        self._behind_since = dict.fromkeys(self.consumers)
         # Consumer name -> instance id of the process confirming (None: none yet)
         self._instance = dict.fromkeys(self.consumers)
         self._instances_seen = {name: set() for name in self.consumers}
@@ -354,15 +358,10 @@ class Producer:
 
     def _lags_locked(self):
         now = time.monotonic()
-        result = {}
-        for name, confirmed in self._confirmed.items():
-            if confirmed >= self._counter:
-                result[name] = 0.0
-            else:
-                # Fall back to the oldest kept if that one was pruned.
-                sent, _ = self._sent.get(confirmed + 1) or next(iter(self._sent.values()))
-                result[name] = now - sent
-        return result
+        return {
+            name: 0.0 if since is None else now - since
+            for name, since in self._behind_since.items()
+        }
 
     def losses(self):
         """Return how many documents each Consumer may have missed, in total.
@@ -516,9 +515,9 @@ class Producer:
             self._counter += 1
             counter = self._counter
             seq = self._seq
-            self._sent[counter] = (time.monotonic(), seq)
+            sent_at = self._last_checkpoint = time.monotonic()
+            self._sent[counter] = (sent_at, seq)
             self._prune_sent_locked()
-            self._last_checkpoint = time.monotonic()
         payload = json.dumps({"counter": counter}).encode()
         frames = [b"checkpoint", self._header(seq), payload]
         try:
@@ -532,30 +531,39 @@ class Producer:
             with self._condition:
                 del self._sent[counter]
                 self._counter -= 1
+                # Whoever confirmed the one before is up to date after all.
+                for name in self.consumers:
+                    if self._confirmed[name] >= self._counter:
+                        self._behind_since[name] = None
             if block or not isinstance(exc, zmq.Again):
                 raise
             # The queue is full, so the Producer is hardly idle.
+            return counter
+        with self._condition:
+            for name, since in self._behind_since.items():
+                if since is None and self._confirmed[name] < counter:
+                    self._behind_since[name] = sent_at
         return counter
 
     def _prune_sent_locked(self):
-        # Keep the checkpoint each Consumer last confirmed, whose seq loss
-        # accounting needs, and everything after it.
-        # An optional Consumer that never confirms must not pin the floor.
-        floor = min(self._confirmed[n] for n in self.required) if self.required else 0
+        # Keep the checkpoints from the oldest one that a Consumer last
+        # confirmed: when it confirms the next ones, lags() needs their send
+        # times and loss accounting their seq. A Consumer that has never
+        # confirmed needs none of them.
+        floor = min((c for c in self._confirmed.values() if c), default=0)
         while self._sent:
             oldest = next(iter(self._sent))
             if oldest >= floor and len(self._sent) <= MAX_CHECKPOINTS_KEPT:
                 break
             del self._sent[oldest]
 
-    def _seq_at_locked(self, counter):
-        """Return the number of documents sent before checkpoint `counter`."""
-        if counter == 0:
-            return 0
-        if counter in self._sent:
-            return self._sent[counter][1]
-        # Pruned. The oldest kept was sent later, so this underestimates loss.
-        return next(iter(self._sent.values()))[1]
+    def _sent_locked(self, counter):
+        """Return (time sent, seq) of checkpoint `counter`.
+
+        If it was pruned, fall back to the oldest kept, which was sent later:
+        this underestimates lag and loss.
+        """
+        return self._sent.get(counter) or next(iter(self._sent.values()))
 
     def _send_locked(self, frames):
         if self._stopping.is_set():
@@ -669,7 +677,7 @@ class Producer:
             # Documents sent after the checkpoint the previous instance last
             # confirmed, and before this instance received anything, may have
             # reached neither.
-            missed = before - self._seq_at_locked(self._confirmed[name])
+            missed = before - self._confirmed_seq[name]
             if missed > 0:
                 what = "restarted" if previous is not None else "connected late"
                 self._record_loss_locked(
@@ -681,7 +689,13 @@ class Producer:
             self._record_loss_locked(
                 name, skipped, f"Consumer {name!r} reports {skipped} documents skipped"
             )
-        self._confirmed[name] = max(self._confirmed[name], counter)
+        if counter > self._confirmed[name]:
+            self._confirmed[name] = counter
+            self._confirmed_seq[name] = self._sent_locked(counter)[1]
+            if counter >= self._counter:
+                self._behind_since[name] = None
+            else:
+                self._behind_since[name] = self._sent_locked(counter + 1)[0]
 
     def _record_loss_locked(self, name, count, description):
         self._lost[name] += count

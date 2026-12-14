@@ -168,9 +168,8 @@ class Producer:
         self._behind_since = dict.fromkeys(self.consumers)
         # Consumer name -> instance id of the process confirming (None: none yet)
         self._instance = dict.fromkeys(self.consumers)
-        self._instances_seen = {name: set() for name in self.consumers}
-        # Consumer name -> `lost` last reported by its current instance
-        self._instance_lost = dict.fromkeys(self.consumers, 0)
+        # Instance id, of every Consumer process seen -> `lost` it last reported
+        self._instance_lost = {}
         # Consumer name -> documents it may have missed: in total, and since
         # flush() last reported on it
         self._lost = dict.fromkeys(self.consumers, 0)
@@ -617,9 +616,13 @@ class Producer:
 
     def _receive_confirmations(self):
         while not self._stopping.is_set():
-            if self._ack.poll(100):
-                self._handle_confirmation(self._ack.recv_multipart())
-            self._maybe_checkpoint_idle()
+            try:
+                if self._ack.poll(100):
+                    self._handle_confirmation(self._ack.recv_multipart())
+                self._maybe_checkpoint_idle()
+            except Exception:
+                # Carry on: without this thread, flush() and lags() stall.
+                logger.exception("Error handling confirmations")
 
     def _maybe_checkpoint_idle(self):
         # Keep lags() current while no documents are flowing. A send in
@@ -662,32 +665,30 @@ class Producer:
             self._condition.notify_all()
 
     def _record_locked(self, name, instance, counter, before, lost):
-        if instance != self._instance[name]:
-            previous = self._instance[name]
-            if instance in self._instances_seen[name] and name not in self._warned_duplicate:
-                self._warned_duplicate.add(name)
-                logger.warning(
-                    "Confirmations for Consumer %r alternate between two "
-                    "instances. Are two Consumers using that name?",
-                    name,
-                )
-            self._instances_seen[name].add(instance)
-            self._instance[name] = instance
-            self._instance_lost[name] = 0
-            # Documents sent after the checkpoint the previous instance last
-            # confirmed, and before this instance received anything, may have
-            # reached neither.
+        if instance not in self._instance_lost:
+            # A new Consumer process. Documents sent after the checkpoint the
+            # previous one last confirmed, and before this one received
+            # anything, may have reached neither.
+            self._instance_lost[instance] = 0
             missed = before - self._confirmed_seq[name]
             if missed > 0:
-                what = "restarted" if previous is not None else "connected late"
+                what = "connected late" if self._instance[name] is None else "restarted"
                 self._record_loss_locked(
                     name, missed, f"Consumer {name!r} {what} and may have missed {missed} documents"
                 )
-        skipped = lost - self._instance_lost[name]
-        if skipped > 0:
-            self._instance_lost[name] = lost
+        elif instance != self._instance[name] and name not in self._warned_duplicate:
+            self._warned_duplicate.add(name)
+            logger.warning(
+                "Confirmations for Consumer %r alternate between two "
+                "instances. Are two Consumers using that name?",
+                name,
+            )
+        self._instance[name] = instance
+        reported = lost - self._instance_lost[instance]
+        if reported > 0:
+            self._instance_lost[instance] = lost
             self._record_loss_locked(
-                name, skipped, f"Consumer {name!r} reports {skipped} documents skipped"
+                name, reported, f"Consumer {name!r} reports {reported} documents skipped"
             )
         if counter > self._confirmed[name]:
             self._confirmed[name] = counter

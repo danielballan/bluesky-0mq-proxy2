@@ -1,8 +1,10 @@
+import json
 import signal
 import threading
 import time
 
 import pytest
+import zmq
 from conftest import Runner, caught_up, run
 
 from bluesky_0mq_proxy2.producer import BlockedError, DataLossError, Producer
@@ -202,3 +204,29 @@ def test_blocked_send_can_be_escaped(escape, kwargs, error, pipeline):
     assert time.monotonic() - start < 5
     assert isinstance(sender.exception, error)
     a.send_signal(signal.SIGCONT)
+
+
+def test_odd_confirmations(make_producer, ctx, addrs, caplog):
+    """Malformed and duplicate confirmations are survived."""
+    producer = make_producer(["a"])
+    producer.checkpoint()
+    push = ctx.socket(zmq.PUSH)
+    push.connect(addrs.ack)
+
+    def confirm(instance, lost, **fields):
+        ack = {"uuid": producer.uuid, "consumer": "a", "instance": instance,
+               "counter": 1, "before": 0, "lost": lost, **fields}
+        push.send_multipart([b"checkpoint", json.dumps(ack).encode()])
+
+    confirm("x", 0, consumer=["a"])  # Unhashable name: once, this killed the thread.
+    # Two Consumers both named a; x lost 4 documents, y none.
+    for _ in range(3):
+        confirm("x", 4)
+        confirm("y", 0)
+    deadline = time.monotonic() + 5
+    while "alternate between two instances" not in caplog.text:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    time.sleep(0.2)  # The rest of the confirmations.
+    assert producer.losses() == {"a": 4}
+    assert "Error handling confirmations" in caplog.text

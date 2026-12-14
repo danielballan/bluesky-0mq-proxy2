@@ -283,6 +283,8 @@ class Producer:
         ------
         TimeoutError
             If the Consumers did not all confirm within `timeout`.
+        RuntimeError
+            If `close` is called while waiting.
         DataLossError
             If any of the Consumers waited for may have missed documents
             since this method last reported on it. They have received
@@ -310,6 +312,8 @@ class Producer:
         next_warning = self.warn_after
         with self._condition:
             while behind := sorted(n for n in names if self._confirmed[n] < counter):
+                if self._stopping.is_set():
+                    raise RuntimeError("Producer closed while flushing")
                 elapsed = time.monotonic() - start
                 if timeout is not None and elapsed >= timeout:
                     raise TimeoutError(f"Consumers did not confirm in time: {behind}")
@@ -458,12 +462,14 @@ class Producer:
     def close(self, linger=5.0):
         """Stop, allowing `linger` seconds to send documents still queued.
 
-        A send blocked by backpressure gives up, raising `RuntimeError` in
-        the thread sending, rather than delaying this.
+        A send blocked by backpressure, or a `flush` waiting, gives up,
+        raising `RuntimeError` in its thread, rather than delaying this.
         """
         if self._stopping.is_set():
             return
         self._stopping.set()
+        with self._condition:
+            self._condition.notify_all()  # Wake flush().
         self._thread.join()
         with self._push_lock:
             self._push.close(linger=int(linger * 1000))

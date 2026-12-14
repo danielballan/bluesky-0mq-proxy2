@@ -115,6 +115,15 @@ def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_produce
     assert "flush has waited" in caplog.text
     assert caplog.text.count("unknown Consumer 'intruder'") == 1
 
+    # A flush waiting for ghost gives up when the Producer is closed.
+    flusher = Runner(producer.flush)
+    flusher.join(0.5)
+    assert flusher.is_alive()
+    producer.close(linger=0)
+    flusher.join(2)
+    assert not flusher.is_alive()
+    assert isinstance(flusher.exception, RuntimeError)
+
 
 def test_restarted_consumer_is_reported(pipeline, spawn_consumer, caplog):
     p = pipeline(["a", "b"], checkpoint_interval=0.1)

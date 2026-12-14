@@ -16,7 +16,7 @@ from bluesky_0mq_proxy2.proxy import Proxy
 
 
 def run(producer, n_events):
-    """Send a run: start, `n_events` events, stop."""
+    """Send a run of `n_events` events, with a small array in each."""
     producer("start", {"uid": "s1"})
     for i in range(n_events):
         producer("event", {"seq_num": i + 1, "data": {"x": np.float64(i), "img": np.zeros((2, 2))}})
@@ -113,6 +113,20 @@ def spawn_consumer(spawn, addrs, tmp_path):
 
 
 @pytest.fixture
+def make_producer(addrs):
+    producers = []
+
+    def make_producer(consumers, **kwargs):
+        producer = Producer(addrs.pull, addrs.ack, consumers, **kwargs)
+        producers.append(producer)
+        return producer
+
+    yield make_producer
+    for producer in producers:
+        producer.close(linger=0)
+
+
+@pytest.fixture
 def run_consumer(addrs):
     """Run a Consumer in a thread; `callback` is called with each envelope."""
     consumers = []
@@ -132,32 +146,24 @@ def run_consumer(addrs):
 
 
 @pytest.fixture
-def make_producer(addrs):
-    producers = []
-
-    def make_producer(consumers, **kwargs):
-        producer = Producer(addrs.pull, addrs.ack, consumers, **kwargs)
-        producers.append(producer)
-        return producer
-
-    yield make_producer
-    for producer in producers:
-        producer.close(linger=0)
-
-
-@pytest.fixture
-def pipeline(start_proxy, spawn_consumer, make_producer):
+def pipeline(start_proxy, spawn_consumer, make_producer, addrs):
     """Start a Proxy, Consumers, and a Producer that has heard from them all.
 
     Returns a namespace with `producer` and `consumers`, a dict of
-    name -> (process, output path).
+    name -> (process, output path), optional ones included.
     """
 
-    def pipeline(names, proxy_kwargs=None, **producer_kwargs):
-        start_proxy(**(proxy_kwargs or {}))
+    def pipeline(names, optional_consumers=(), proxy_kwargs=None, **producer_kwargs):
+        proxy_kwargs = dict(proxy_kwargs or {})
+        if optional_consumers:
+            proxy_kwargs["pub_optional_address"] = addrs.pub_optional
+        start_proxy(**proxy_kwargs)
         consumers = {name: spawn_consumer(name) for name in names}
-        producer = make_producer(list(names), **producer_kwargs)
+        consumers |= {name: spawn_consumer(name, optional=True) for name in optional_consumers}
+        producer = make_producer(list(names), optional_consumers=optional_consumers, **producer_kwargs)
         producer.wait_for_consumers(timeout=10)
+        if optional_consumers:
+            producer.flush(timeout=10, consumers=optional_consumers)  # Subscribed too.
         return SimpleNamespace(producer=producer, consumers=consumers)
 
     return pipeline

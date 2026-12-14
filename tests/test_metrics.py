@@ -93,7 +93,7 @@ def test_producer_metrics(start_proxy, spawn_consumer, make_producer):
     assert 0 < m[(P + "handshake_seconds", ())] < 10
 
 
-def test_proxy_and_consumer_metrics(start_proxy, make_producer, run_consumer):
+def test_proxy_and_consumer_metrics(start_proxy, run_consumer, make_producer):
     proxy, _ = start_proxy(hwm=10)
     release = threading.Event()
     slow = {"start": 0.0, "event": 0.01, "stop": 0.0}

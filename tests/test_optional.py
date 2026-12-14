@@ -4,21 +4,9 @@ import signal
 import time
 
 import pytest
-from conftest import Runner
+from conftest import Runner, run
 
-from bluesky_0mq_proxy2.producer import DataLossError, Producer
-
-
-def run(producer, n_events):
-    producer("start", {"uid": "s1"})
-    for i in range(n_events):
-        producer("event", {"seq_num": i + 1, "data": "x" * 1000})
-    producer("stop", {"run_start": "s1"})
-
-
-def test_a_name_cannot_be_both(addrs):
-    with pytest.raises(ValueError, match="both"):
-        Producer(addrs.pull, addrs.ack, ["a"], optional_consumers=["a"])
+from bluesky_0mq_proxy2.producer import DataLossError
 
 
 def test_absent_optional_consumer_does_not_hold_the_first_document(
@@ -35,18 +23,18 @@ def test_absent_optional_consumer_does_not_hold_the_first_document(
         producer.flush(timeout=0.5, consumers=["viewer"])
 
 
-def test_stalled_optional_consumer_loses_documents_instead_of_blocking(
-    start_proxy, spawn_consumer, make_producer, addrs, caplog
-):
+def test_stalled_optional_consumer_loses_documents_instead_of_blocking(pipeline, caplog):
     caplog.set_level("INFO")
-    start_proxy(pub_optional_address=addrs.pub_optional, hwm=10)
-    writer, writer_out = spawn_consumer("writer")
-    viewer, viewer_out = spawn_consumer("viewer", optional=True)
-    producer = make_producer(
-        ["writer"], optional_consumers=["viewer"], hwm=10, checkpoint_interval=0.1
+    p = pipeline(
+        ["writer"],
+        optional_consumers=["viewer"],
+        proxy_kwargs={"hwm": 10},
+        hwm=10,
+        checkpoint_interval=0.1,
     )
-    producer.wait_for_consumers(timeout=10)
-    producer.flush(timeout=10, consumers=["viewer"])  # Subscribed now.
+    producer = p.producer
+    writer, writer_out = p.consumers["writer"]
+    viewer, viewer_out = p.consumers["viewer"]
     run(producer, 3)
     producer.flush(timeout=5, consumers=["writer", "viewer"])
     assert producer.losses() == {"writer": 0, "viewer": 0}
@@ -77,18 +65,3 @@ def test_stalled_optional_consumer_loses_documents_instead_of_blocking(
         assert proc.wait(10) == 0
     assert len(writer_out.read_text().splitlines()) == 5 + 2002
     assert len(viewer_out.read_text().splitlines()) == 5 + 2002 - lost
-
-
-def test_required_consumer_still_raises(start_proxy, spawn_consumer, make_producer, addrs):
-    """Sanity: with an optional one alongside, the required one is as strict as before."""
-    start_proxy(pub_optional_address=addrs.pub_optional)
-    writer, _ = spawn_consumer("writer")
-    spawn_consumer("viewer", optional=True)
-    producer = make_producer(["writer"], optional_consumers=["viewer"], checkpoint_interval=0.1)
-    producer.wait_for_consumers(timeout=10)
-    writer.kill()
-    writer.wait(10)
-    run(producer, 1)
-    spawn_consumer("writer")
-    with pytest.raises(DataLossError, match="'writer'"):
-        producer.flush(timeout=10)

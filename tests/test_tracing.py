@@ -8,7 +8,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from bluesky_0mq_proxy2.consumer import Consumer
 from bluesky_0mq_proxy2.producer import BlockedError
 
 # A tracer provider can be installed once per process.
@@ -27,25 +26,6 @@ def spans():
         return [s for s in EXPORTER.get_finished_spans() if s.name == f"bluesky_0mq_proxy2.{name}"]
 
     return spans
-
-
-@pytest.fixture
-def run_consumer(addrs):
-    """Run a Consumer in a thread; `callback` is called with each envelope."""
-    consumers = []
-
-    def run_consumer(name, callback, hwm=1000):
-        consumer = Consumer(addrs.pub, addrs.ack, name, hwm=hwm)
-        thread = threading.Thread(target=consumer.run, args=(callback,), daemon=True)
-        thread.start()
-        consumers.append((consumer, thread))
-        return consumer
-
-    yield run_consumer
-    for consumer, thread in consumers:
-        consumer.stop()
-        thread.join(10)
-        assert not thread.is_alive()
 
 
 def test_consumer_spans_join_the_producers_trace(start_proxy, run_consumer, make_producer, spans):

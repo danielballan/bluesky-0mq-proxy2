@@ -2,18 +2,10 @@ import signal
 import threading
 import time
 
-import numpy as np
 import pytest
-from conftest import Runner, caught_up
+from conftest import Runner, caught_up, run
 
 from bluesky_0mq_proxy2.producer import BlockedError, DataLossError, Producer
-
-
-def run(producer, n_events):
-    producer("start", {"uid": "s1"})
-    for i in range(n_events):
-        producer("event", {"seq_num": i + 1, "data": {"x": np.float64(i), "img": np.zeros((2, 2))}})
-    producer("stop", {"run_start": "s1"})
 
 
 @pytest.mark.parametrize(
@@ -22,8 +14,9 @@ def run(producer, n_events):
         ({"consumers": []}, ValueError),
         ({"consumers": "a"}, TypeError),
         ({"block_timeout": 0}, ValueError),
+        ({"optional_consumers": ["a"]}, ValueError),
     ],
-    ids=["no-consumers", "consumers-str", "block_timeout-zero"],
+    ids=["no-consumers", "consumers-str", "block_timeout-zero", "required-and-optional"],
 )
 def test_invalid_arguments(addrs, kwargs, error):
     kwargs = {"consumers": ["a"], **kwargs}
@@ -122,7 +115,8 @@ def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_produce
 
 
 def test_restarted_consumer_is_reported(pipeline, spawn_consumer, caplog):
-    p = pipeline(["a", "b"], checkpoint_interval=0.1)
+    # An optional Consumer alongside changes nothing for the required ones.
+    p = pipeline(["a", "b"], optional_consumers=["viewer"], checkpoint_interval=0.1)
     producer = p.producer
     b, b_output = p.consumers["b"]
     run(producer, 3)
@@ -142,12 +136,12 @@ def test_restarted_consumer_is_reported(pipeline, spawn_consumer, caplog):
         producer.flush(timeout=10)
     assert info.value.losses == {"b": 5}
     assert "Consumer 'b' restarted and may have missed 5 documents" in caplog.text
-    assert producer.losses() == {"a": 0, "b": 5}
+    assert producer.losses() == {"a": 0, "b": 5, "viewer": 0}
     # Reported once; from here on, b has everything sent since.
     producer.flush(timeout=5)
     run(producer, 3)
     producer.flush(timeout=5)
-    assert producer.losses() == {"a": 0, "b": 5}
+    assert producer.losses() == {"a": 0, "b": 5, "viewer": 0}
 
     b.send_signal(signal.SIGTERM)
     assert b.wait(10) == 0

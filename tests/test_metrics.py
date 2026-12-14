@@ -10,7 +10,6 @@ import pytest
 from conftest import Runner
 from prometheus_client.parser import text_string_to_metric_families
 
-from bluesky_0mq_proxy2.consumer import Consumer
 from bluesky_0mq_proxy2.metrics import MetricsServer, format_metrics
 from bluesky_0mq_proxy2.producer import BlockedError
 
@@ -94,7 +93,7 @@ def test_producer_metrics(start_proxy, spawn_consumer, make_producer):
     assert 0 < m[(P + "handshake_seconds", ())] < 10
 
 
-def test_proxy_and_consumer_metrics(start_proxy, make_producer, addrs):
+def test_proxy_and_consumer_metrics(start_proxy, run_consumer, make_producer):
     proxy, _ = start_proxy(hwm=10)
     release = threading.Event()
     slow = {"start": 0.0, "event": 0.01, "stop": 0.0}
@@ -103,55 +102,49 @@ def test_proxy_and_consumer_metrics(start_proxy, make_producer, addrs):
         release.wait()
         time.sleep(slow[envelope["name"]])
 
-    consumer = Consumer(addrs.pub, addrs.ack, "a", hwm=10)
-    thread = threading.Thread(target=consumer.run, args=(callback,), daemon=True)
-    thread.start()
-    try:
-        producer = make_producer(["a"], hwm=10, checkpoint_interval=0.1)
-        producer.wait_for_consumers(timeout=10)
-        m = scrape(proxy)
-        assert m[(P + "proxy_send_blocked_seconds", ())] == 0.0
+    consumer = run_consumer("a", callback, hwm=10)
+    producer = make_producer(["a"], hwm=10, checkpoint_interval=0.1)
+    producer.wait_for_consumers(timeout=10)
+    m = scrape(proxy)
+    assert m[(P + "proxy_send_blocked_seconds", ())] == 0.0
 
-        def send():
-            producer("start", {"uid": "s1"})
-            for i in range(n_events):
-                producer("event", {"seq_num": i, "data": "x" * 4096})
-            producer("stop", {"run_start": "s1"})
+    def send():
+        producer("start", {"uid": "s1"})
+        for i in range(n_events):
+            producer("event", {"seq_num": i, "data": "x" * 4096})
+        producer("stop", {"run_start": "s1"})
 
-        # The Consumer holds its first document, so every queue (and the
-        # kernel's socket buffers) fills up and the Proxy blocks sending.
-        n_events = 200
-        sender = Runner(send)
-        time.sleep(1)
-        assert sender.is_alive()
-        m = scrape(proxy)
-        assert m[(P + "proxy_send_blocked_seconds", ())] > 0.5  # Blocked right now.
-        release.set()
-        sender.join(30)
-        assert sender.exception is None
-        producer.flush(timeout=10)
+    # The Consumer holds its first document, so every queue (and the
+    # kernel's socket buffers) fills up and the Proxy blocks sending.
+    n_events = 200
+    sender = Runner(send)
+    time.sleep(1)
+    assert sender.is_alive()
+    m = scrape(proxy)
+    assert m[(P + "proxy_send_blocked_seconds", ())] > 0.5  # Blocked right now.
+    release.set()
+    sender.join(30)
+    assert sender.exception is None
+    producer.flush(timeout=10)
 
-        m = scrape(proxy)
-        # Documents, plus the checkpoints (idle ones keep coming).
-        forwarded = m[(P + "proxy_messages_forwarded_total", ())]
-        assert n_events + 2 < forwarded <= n_events + 2 + producer.checkpoints_sent
-        assert m[(P + "proxy_bytes_forwarded_total", ())] > producer.bytes_sent
-        assert m[(P + "proxy_send_blocked_seconds_total", ())] > 0.5
-        assert m[(P + "proxy_send_blocked_seconds", ())] == 0.0
+    m = scrape(proxy)
+    # Documents, plus the checkpoints (idle ones keep coming).
+    forwarded = m[(P + "proxy_messages_forwarded_total", ())]
+    assert n_events + 2 < forwarded <= n_events + 2 + producer.checkpoints_sent
+    assert m[(P + "proxy_bytes_forwarded_total", ())] > producer.bytes_sent
+    assert m[(P + "proxy_send_blocked_seconds_total", ())] > 0.5
+    assert m[(P + "proxy_send_blocked_seconds", ())] == 0.0
 
-        m = scrape(consumer)
-        assert m[(P + "consumer_documents_processed_total", (("document", "event"),))] == n_events
-        assert m[(P + "consumer_documents_processed_total", (("document", "stop"),))] == 1
-        assert m[(P + "consumer_callback_seconds_count", ())] == n_events + 2
-        assert m[(P + "consumer_callback_seconds_sum", ())] > n_events * 0.01
-        assert m[(P + "consumer_callback_seconds_bucket", (("le", "0.001"),))] >= 1  # stop
-        assert m[(P + "consumer_callback_seconds_bucket", (("le", "0.1"),))] >= n_events + 1
-        assert m[(P + "consumer_callback_seconds_bucket", (("le", "+Inf"),))] == n_events + 2
-        assert m[(P + "consumer_documents_missed_total", ())] == 0
-        assert m[(P + "consumer_checkpoints_confirmed_total", ())] > 0
-    finally:
-        consumer.stop()
-        thread.join(10)
+    m = scrape(consumer)
+    assert m[(P + "consumer_documents_processed_total", (("document", "event"),))] == n_events
+    assert m[(P + "consumer_documents_processed_total", (("document", "stop"),))] == 1
+    assert m[(P + "consumer_callback_seconds_count", ())] == n_events + 2
+    assert m[(P + "consumer_callback_seconds_sum", ())] > n_events * 0.01
+    assert m[(P + "consumer_callback_seconds_bucket", (("le", "0.001"),))] >= 1  # stop
+    assert m[(P + "consumer_callback_seconds_bucket", (("le", "0.1"),))] >= n_events + 1
+    assert m[(P + "consumer_callback_seconds_bucket", (("le", "+Inf"),))] == n_events + 2
+    assert m[(P + "consumer_documents_missed_total", ())] == 0
+    assert m[(P + "consumer_checkpoints_confirmed_total", ())] > 0
 
 
 def test_cli_serves_metrics(spawn, spawn_consumer, addrs, make_producer):

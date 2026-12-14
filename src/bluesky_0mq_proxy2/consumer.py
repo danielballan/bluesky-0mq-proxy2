@@ -22,7 +22,8 @@ the Producer, where the payload is JSON with:
   can tell a restarted Consumer from one that kept running
 - `before`: how many documents the Producer had sent before this instance
   received anything from it
-- `lost`: how many documents this instance has seen skipped since then
+- `lost`: how many documents this instance has missed since then (gaps in
+  `seq`) or failed to process (the callback raised)
 - `optional`: whether this Consumer was started as optional
 """
 
@@ -93,7 +94,7 @@ class Consumer:
         self.instance = str(uuid.uuid4())
         # Per Producer (by uuid): the last seq received, how many documents it
         # had sent before the first message received here, and how many have
-        # been skipped since.
+        # been missed or failed since.
         self._producer = None
         self._last_seq = 0
         self._before = 0
@@ -102,6 +103,7 @@ class Consumer:
         self._callback_seconds = 0.0  # Time in the callback: total, and per bucket
         self._callback_counts = [0] * (len(CALLBACK_BUCKETS) + 1)
         self._missed_total = 0  # Documents not received, over all Producers
+        self._failed_total = 0  # Documents the callback raised on
         self._confirmed_total = 0
         self._stopping = threading.Event()
         self._ctx = zmq.Context()
@@ -119,6 +121,8 @@ class Consumer:
         document before it, so the Producer takes a confirmation to mean that
         those documents have been processed. A `callback` that only queues
         the document for another thread confirms more than has happened.
+        If `callback` raises, the exception is logged and the document is
+        reported to the Producer as lost, like one never received.
 
         Each call runs in a span named `bluesky_0mq_proxy2.consume`,
         a child of the span that was active in the Producer when the document
@@ -169,26 +173,33 @@ class Consumer:
         self._stopping.set()
 
     def _process(self, callback, header, seq, payload):
-        envelope = json.loads(payload)
-        attributes = {
-            "messaging.system": "zeromq",
-            "messaging.operation.type": "process",
-            "messaging.destination.name": self.sub_address,
-            "messaging.message.body.size": len(payload),
-            "bluesky.document.name": envelope["name"],
-            "bluesky_0mq_proxy2.consumer": self.name,
-            "bluesky_0mq_proxy2.seq": seq,
-        }
         start = time.monotonic()
-        with tracer.start_as_current_span(
-            "bluesky_0mq_proxy2.consume",
-            context=propagate.extract(header),
-            kind=trace.SpanKind.CONSUMER,
-            attributes=attributes,
-        ):
-            callback(envelope)
+        try:
+            envelope = json.loads(payload)
+            name = envelope["name"]
+            attributes = {
+                "messaging.system": "zeromq",
+                "messaging.operation.type": "process",
+                "messaging.destination.name": self.sub_address,
+                "messaging.message.body.size": len(payload),
+                "bluesky.document.name": name,
+                "bluesky_0mq_proxy2.consumer": self.name,
+                "bluesky_0mq_proxy2.seq": seq,
+            }
+            with tracer.start_as_current_span(
+                "bluesky_0mq_proxy2.consume",
+                context=propagate.extract(header),
+                kind=trace.SpanKind.CONSUMER,
+                attributes=attributes,
+            ):
+                callback(envelope)
+        except Exception:
+            # Carry on, but make sure the Producer hears of it.
+            logger.exception("Failed to process document %d; reporting it as lost", seq)
+            self._lost += 1
+            self._failed_total += 1
+            return
         elapsed = time.monotonic() - start
-        name = envelope["name"]
         self._processed_by_name[name] = self._processed_by_name.get(name, 0) + 1
         self._callback_seconds += elapsed
         self._callback_counts[bisect.bisect_left(CALLBACK_BUCKETS, elapsed)] += 1
@@ -217,6 +228,12 @@ class Consumer:
                 "Documents this Consumer did not receive: sent before it "
                 "connected, or skipped in transit (by seq, so exact).",
                 [("", {}, self._missed_total)],
+            ),
+            Metric(
+                "consumer_documents_failed_total",
+                "counter",
+                "Documents the callback raised an exception on.",
+                [("", {}, self._failed_total)],
             ),
             Metric(
                 "consumer_checkpoints_confirmed_total",

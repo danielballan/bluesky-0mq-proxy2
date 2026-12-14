@@ -84,7 +84,7 @@ def test_prints_documents_and_confirms_checkpoints(wired):
     ]
 
 
-def test_reports_skipped_documents(wired):
+def test_reports_missed_and_failed_documents(wired):
     push, ack = wired.push, wired.ack
     document(push, 1, "start", {})
     document(push, 4, "event", {})  # Documents 2 and 3 never arrive.
@@ -92,9 +92,12 @@ def test_reports_skipped_documents(wired):
     assert receive_ack(ack)["lost"] == 2
     checkpoint(push, 6, 2)  # Documents 5 and 6 never arrive either.
     assert receive_ack(ack)["lost"] == 4
-    document(push, 7, "stop", {})
-    checkpoint(push, 7, 3)
-    assert receive_ack(ack)["lost"] == 4
+    # The callback (printing) raises on a document without "doc". The
+    # Consumer carries on, and counts it as lost.
+    push.send_multipart([b"document", header(7), b'{"name": "event"}'])
+    document(push, 8, "stop", {})
+    checkpoint(push, 8, 3)
+    assert receive_ack(ack)["lost"] == 5
 
     # A new Producer starts a new count, and its documents sent before the
     # Consumer heard from it are reported as `before`.

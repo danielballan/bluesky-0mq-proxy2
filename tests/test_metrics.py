@@ -144,6 +144,7 @@ def test_proxy_and_consumer_metrics(start_proxy, make_producer, run_consumer):
     assert m[(P + "consumer_callback_seconds_bucket", (("le", "0.1"),))] >= n_events + 1
     assert m[(P + "consumer_callback_seconds_bucket", (("le", "+Inf"),))] == n_events + 2
     assert m[(P + "consumer_documents_missed_total", ())] == 0
+    assert m[(P + "consumer_documents_failed_total", ())] == 0
     assert m[(P + "consumer_checkpoints_confirmed_total", ())] > 0
 
 

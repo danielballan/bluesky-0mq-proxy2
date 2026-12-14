@@ -374,7 +374,8 @@ class Producer:
             Consumer name -> documents sent while it was not receiving (an
             upper bound, since a Consumer that restarts may have received
             some documents after the checkpoint it last confirmed) plus
-            documents it reported skipped, in all since the Producer started.
+            documents it reported missing or failing to process, in all
+            since the Producer started.
         """
         with self._condition:
             return dict(self._lost)
@@ -707,7 +708,7 @@ class Producer:
         if reported > 0:
             self._instance_lost[instance] = lost
             self._record_loss_locked(
-                name, reported, f"Consumer {name!r} reports {reported} documents skipped"
+                name, reported, f"Consumer {name!r} reports {reported} documents missed or failed"
             )
         if counter > self._confirmed[name]:
             self._confirmed[name] = counter

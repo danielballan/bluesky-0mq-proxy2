@@ -109,8 +109,8 @@ CHECKPOINT message carries:
 - `before`: the `seq` of the first message this Consumer process received
   from this Producer, that is, how many documents the Producer had sent
   before this Consumer process heard from it
-- `lost`: how many documents this Consumer process has seen skipped since
-  then, judging by gaps in `seq`
+- `lost`: how many documents this Consumer process has missed since then,
+  judging by gaps in `seq`, or failed to process (its callback raised)
 - `optional`: whether the Consumer was started as optional, so that the
   Producer can warn when the two disagree
 
@@ -193,7 +193,7 @@ increment or two per message; the Consumer also times each callback.
   a Consumer whose queue is full, now and in total.
 - Consumer: documents processed by name; a histogram of callback durations;
   documents it did not receive (by `seq`, so exact, unlike the Producer's
-  upper bound); checkpoints confirmed.
+  upper bound); documents its callback raised on; checkpoints confirmed.
 
 ### Synchronization
 
@@ -210,7 +210,7 @@ Consumer is missing, call `wait_for_consumers`.
 
 Documents missed by a Consumer are gone: there is no replay. The Producer can still
 notice that a Consumer missed some, and say so instead of letting `flush`
-report success. It detects three cases:
+report success. It detects four cases:
 
 **A Consumer restarts.** Suppose Consumer B confirmed checkpoint 5, then
 crashed. The Producer kept sending (to the other Consumers), and the Proxy
@@ -228,6 +228,10 @@ documents sent before the Consumer connected are counted as missed.
 document's `seq` is one more than the previous one's, so the Consumer notices a
 gap, counts the missing documents in `lost`, and reports it in every
 confirmation.
+
+**A Consumer fails to process a document.** When its callback raises, the
+Consumer logs the exception, counts the document in `lost` too, and carries
+on with the next one.
 
 After any of these, the next `flush` raises `DataLossError`, naming each
 affected Consumer and how many documents it may have missed. The `flush` after

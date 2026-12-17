@@ -29,7 +29,7 @@ def spans():
 
 
 def test_consumer_spans_join_the_producers_trace(start_proxy, run_consumer, make_producer, spans):
-    start_proxy()
+    start_proxy(required=("a",))
     received = []
     run_consumer("a", received.append)
     producer = make_producer(["a"], context={"username": "dallan"})
@@ -65,7 +65,7 @@ def test_consumer_spans_join_the_producers_trace(start_proxy, run_consumer, make
 
 
 def test_blocked_send_is_a_span(start_proxy, run_consumer, make_producer, spans):
-    start_proxy(hwm=10)
+    start_proxy(required=("a",), hwm=10)
     release = threading.Event()
 
     def stall(envelope):
@@ -93,10 +93,11 @@ def test_header_carries_traceparent(start_proxy, ctx, addrs, make_producer):
     """What the Consumer gets: a W3C traceparent in the header, when traced."""
     import zmq
 
-    start_proxy()
+    # No required Consumers: snoop on the optional socket.
+    start_proxy(pub_optional_address=addrs.pub_optional)
     sub = ctx.socket(zmq.SUB)
     sub.subscribe(b"")
-    sub.connect(addrs.pub)
+    sub.connect(addrs.pub_optional)
     producer = make_producer(["a"], checkpoint_interval=0.1)
     # Not waiting for the Consumer named a: read the handshake checkpoints.
     deadline = time.monotonic() + 10

@@ -46,7 +46,7 @@ P = "bluesky_0mq_proxy2_"
 
 def test_producer_metrics(start_proxy, spawn_consumer, make_producer):
     weird = 'we"ird\\name'  # Exercises label escaping.
-    start_proxy(hwm=10)
+    start_proxy(required=("a", weird), hwm=10)
     spawn_consumer("a")
     weird_consumer, _ = spawn_consumer(weird)
     producer = make_producer(["a", weird], hwm=10, block_timeout=1, checkpoint_interval=0.1)
@@ -94,7 +94,7 @@ def test_producer_metrics(start_proxy, spawn_consumer, make_producer):
 
 
 def test_proxy_and_consumer_metrics(start_proxy, run_consumer, make_producer):
-    proxy, _ = start_proxy(hwm=10)
+    proxy, _ = start_proxy(required=("a",), hwm=10)
     release = threading.Event()
     slow = {"start": 0.0, "event": 0.01, "stop": 0.0}
 
@@ -105,8 +105,10 @@ def test_proxy_and_consumer_metrics(start_proxy, run_consumer, make_producer):
     consumer = run_consumer("a", callback, hwm=10)
     producer = make_producer(["a"], hwm=10, checkpoint_interval=0.1)
     producer.wait_for_consumers(timeout=10)
+    a = (("consumer", "a"),)
     m = scrape(proxy)
-    assert m[(P + "proxy_send_blocked_seconds", ())] == 0.0
+    assert m[(P + "proxy_send_blocked_seconds", a)] == 0.0
+    assert m[(P + "proxy_consumer_connected", a)] == 1
 
     def send():
         producer("start", {"uid": "s1"})
@@ -121,7 +123,7 @@ def test_proxy_and_consumer_metrics(start_proxy, run_consumer, make_producer):
     time.sleep(1)
     assert sender.is_alive()
     m = scrape(proxy)
-    assert m[(P + "proxy_send_blocked_seconds", ())] > 0.5  # Blocked right now.
+    assert m[(P + "proxy_send_blocked_seconds", a)] > 0.5  # Blocked right now.
     release.set()
     sender.join(30)
     assert sender.exception is None
@@ -132,8 +134,8 @@ def test_proxy_and_consumer_metrics(start_proxy, run_consumer, make_producer):
     forwarded = m[(P + "proxy_messages_forwarded_total", ())]
     assert n_events + 2 < forwarded <= n_events + 2 + producer.checkpoints_sent
     assert m[(P + "proxy_bytes_forwarded_total", ())] > producer.bytes_sent
-    assert m[(P + "proxy_send_blocked_seconds_total", ())] > 0.5
-    assert m[(P + "proxy_send_blocked_seconds", ())] == 0.0
+    assert m[(P + "proxy_send_blocked_seconds_total", a)] > 0.5
+    assert m[(P + "proxy_send_blocked_seconds", a)] == 0.0
 
     m = scrape(consumer)
     assert m[(P + "consumer_documents_processed_total", (("document", "event"),))] == n_events
@@ -158,9 +160,12 @@ def test_cli_serves_metrics(spawn, spawn_consumer, addrs, make_producer):
             return s.getsockname()[1]
 
     proxy_port, consumer_port = free_port(), free_port()
-    spawn("proxy", "--pull", addrs.pull, "--pub", addrs.pub, "--metrics-port", str(proxy_port))
     spawn(
-        "consumer", "--sub", addrs.pub, "--ack", addrs.ack, "--name", "a",
+        "proxy", "--pull", addrs.pull, "--router", addrs.router, "--required", "a",
+        "--metrics-port", str(proxy_port),
+    )
+    spawn(
+        "consumer", "--proxy", addrs.router, "--ack", addrs.ack, "--name", "a",
         "--metrics-port", str(consumer_port),
     )
     producer = make_producer(["a"])

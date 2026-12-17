@@ -9,9 +9,9 @@ read something I could not be bothered to write._
 - Keep a document queue outside of the RunEngine process.
 - Support multiple subscribers.
 - Apply backpressure to the RunEngine (block) when the queue is full.
-- Enable the RunEngine process to wait for subscribers to catch up (flush).
-  This is required to enable adaptive logic that needs access to external
-  (e.g., Area Detector image) data via Tiled.
+- Enable the RunEngine process to wait for certain subscribers to catch up
+  (flush).  This is required to enable adaptive logic that needs access to
+  external (e.g., Area Detector image) data via Tiled.
 - Enable observability of each subscriber's approximate time lag. The enables
   the process feeding the RunEngine (e.g., blueapi, RE manager) to proactively
   wait.  It also can be monitored to detect problems.
@@ -28,11 +28,10 @@ read something I could not be bothered to write._
 - No replay for "late subscribers." This is what Tiled Websockets provides.
   A Consumer that restarts, or connects after documents were sent, has
   missed them for good. The Producer detects and reports this but cannot repair it.
-- No precise queue size, only estimated delivery time lag. The 0MQ proxy does not expose it.
 - No per-message delivery confirmation, but checkpoints periodically and on demand.
 - The queue is bounded in messages, not bytes. Bluesky documents can vary in size
-  from a few hundred bytes to megabytes (arrays inline in events), so the RAM held before
-  backpressure engages is not bounded.
+  from a few hundred bytes to megabytes (arrays inline in events), so the RAM
+  held before backpressure engages is not bounded.
 
 Overcoming these limitations could be done in 0MQ, but only with substantial
 added complexity and custom code. If it comes to that, we should consider
@@ -44,23 +43,23 @@ something more heavyweight like NATS JetStream or Kafka.
   any documents enqueued are forfeit. This is not any worse than the unbuffered
   scenario, in which the RunEngine would have remained blocked by I/O and the
   data points would not have been taken in the first place. We stipulate this
-  because shipping documents off of the host over TCP introduces both network
-  latency, in tension with the goal of reducing jitter, and new failure modes.
+  because shipping documents off of the host over TCP introduces new failure modes
+  and network latency, in tension with the goal of reducing jitter.
 
 ## Design
 
 ### Components
 
 - Producer, subscribed to the RunEngine
+- Wrapper, which provides additional context (e.g., username, access tags,
+  tokens(s))
 - Proxy, which holds the queue
-- Consumers, which receive documents from the Proxy
+- Required and Optional Consumers, which receive documents from the Proxy
 
-Crucially, the queue management is handled by 0MQ's C code, fast, battle-tested
-code that we do not need to own.
-
-The Proxy's forwarding loop is a few lines of Python rather than 0MQ's
-built-in proxy. The built-in one, once blocked by a stalled Consumer, cannot
-be told to stop; ours checks for a stop request while blocked.
+The Proxy is _not_ the built-in C implementation provided by 0MQ. Instead, it
+is implemented in Python. This gives us increased visibility into the flow of
+documents and increased flexibility for supporting a combination of blocking
+and non-blocking (lossy) subscribers.
 
 ### Diagram
 
@@ -68,25 +67,31 @@ be told to stop; ours checks for a stop request while blocked.
 flowchart LR
     subgraph host["RunEngine host (or k8s Pod)"]
         RE[RunEngine] -- "(name, doc)" --> Producer
-        Producer -- "PUSH → PULL<br/>documents, CHECKPOINT" --> Proxy
+        Producer -- "PUSH → PULL<br/>documents, CHECKPOINT" --> Wrapper
+        Wrapper -- "PUSH → PULL" --> Proxy
     end
-    Proxy -- "PUB → SUB<br/>(NODROP)" --> C1[Consumer A]
-    Proxy -- "PUB → SUB<br/>(NODROP)" --> C2[Consumer B]
+    Proxy -- "ROUTER → DEALER<br/>by name" --> C1[Required Consumer A]
+    Proxy -- "PUB → SUB<br/>(drops when behind)" --> C2[Optional Consumer B]
     C1 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Producer
     C2 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Producer
 ```
 
 Solid arrows carry documents and CHECKPOINT messages; dotted arrows carry
-delivery confirmations. The Proxy binds its PULL and PUB sockets and the
-Producer binds its PULL socket; all other sockets connect.
+delivery confirmations. The Proxy binds its PULL, ROUTER, and PUB sockets;
+the Wrapper and the Producer bind their PULL sockets; all other sockets
+connect.
 
 ### Messages
 
 The Producer sends:
-- Bluesky documents, wrapped in an envelope with any context as needed
-  (e.g., username, access tags, token(s))
+- Bluesky documents
 - CHECKPOINT messages, containing a UUID4 (unique per process) and an
   incrementing counter
+
+The Wrapper sends:
+- Bluesky documents, forwarded from the Producer, wrapped in an envelope with
+  any context as needed (e.g., username, access tags, token(s))
+- CHECKPOINT messages, forwarded from the Producer as is
 
 The Consumer sends:
 - CHECKPOINT messages, confirming delivery of all messages up to that
@@ -98,7 +103,8 @@ payload. The header carries the Producer's UUID4 and `seq`, the number of
 documents the Producer has sent so far, and, when a trace is active in the
 Producer, its W3C `traceparent` (see "Tracing" below). The context sits under
 its own key in the envelope, `{"name": ..., "doc": ..., "context": {...}}`.
-Every Consumer sees it, so it is no place for a secret.
+Every Consumer receives it, so it can carry signatures but it must not
+carry secrets.
 
 Besides the Producer's UUID and counter and its own name, the Consumer's
 CHECKPOINT message carries:
@@ -118,35 +124,47 @@ CHECKPOINT message carries:
 
 - Proxy:
   - Binds a PULL socket to receive messages from the Producer
-  - Binds a PUB socket to send messages to Consumers
-  - Binds a second PUB socket, which drops rather than blocks, for optional
+  - Binds a ROUTER socket for required Consumers, whose names (0...N) are
+    given at Proxy startup. Each message is sent to each name; the send
+    blocks while that Consumer's queue is full or it is not connected.
+  - Binds a PUB socket, which drops rather than blocks, for optional
     Consumers
 
 - Producer:
   - Connects a PUSH socket to send messages to the Proxy
-  - Binds a PULL socket to receive delivery confirmation from Consumers
+  - Binds a PULL socket to receive delivery confirmations from Consumers
 
-- Consumer:
+- Wrapper:
+  - Binds a PULL socket to receive messages from the Producer
+  - Connects a PUSH socket to send messages to the Proxy
+
+- Required Consumer:
+  - Connects a DEALER socket, with its name as the routing identity, to
+    receive messages from the Proxy. One process per name: a newcomer with
+    the same name takes the stream over (both see it as `seq` gaps).
+  - Connects a PUSH socket to send delivery confirmations to the Producer
+
+- Optional Consumer:
   - Connects a SUB socket to receive messages from the Proxy
-  - Connects a PUSH socket to send delivery confirmation from Consumers
+  - Connects a PUSH socket to send delivery confirmations to the Producer
 
 ### Backpressure
 
-The Proxy's PUB socket is configured with NODROP, so that when a Consumer's
-queue is full, PUB blocks, the Proxy stops reading from PULL, and ultimately
-the Producer's PUSH socket blocks.
+Documents flow to each required Consumer through a chain of bounded queues,
+from the Producer through the Wrapper and the Proxy. When a required
+Consumer's queue is full, or it is disconnected, the Proxy stops forwarding;
+when the queues upstream of it reach their configurable high water mark, the
+Producer blocks.
 
 The Producer blocks inside the RunEngine's subscription callback. While it is
-blocked, the RunEngine cannot pause, stop, or abort. Every Consumer is
-required unless declared optional (next section), so a single required
-Consumer that stops reading stalls acquisition.
+blocked, the RunEngine cannot pause, stop, or abort. A single required Consumer
+that stops reading stalls acquisition.
 
-A required Consumer that dies, on the other hand, holds nothing up: the Proxy
-forgets it, and documents go on without it. The loss is reported (see "Loss
-detection"), but only by the `flush` after the Consumer comes back. Setting
-`max_lag` makes the Producer block when a required Consumer lags by more than
-that many seconds, as it would for one that stopped reading, so that the
-documents wait for the Consumer to restart instead.
+A required Consumer that dies holds acquisition up the same way: the Proxy
+waits for a process with its name to connect again. Only the messages already
+queued for the dead one are lost, and reported (see "Loss detection").
+Setting `max_lag` makes the Producer block as soon as a required Consumer
+lags by more than that many seconds, before the queues fill.
 
 By default the Producer blocks for as long as it takes, logging a warning
 every few seconds. Setting `block_timeout` puts a limit on it: when the limit
@@ -156,17 +174,17 @@ exceptions from subscriptions by default, so the run fails instead of hanging.
 ### Optional Consumers
 
 Some Consumers should never hold up acquisition: a live viewer, a debugging
-printer, an experimental writer. The Proxy has a second PUB socket for them
+printer, an experimental writer. The Proxy has a PUB socket for them
 (`--pub-optional`, on by default; it costs the Proxy about 15% of its
-throughput when nobody is subscribed), without NODROP: when such a Consumer's
-queue is full, the Proxy drops the message for it and moves on. The Producer
-takes their names in `optional_consumers`. It does not wait for them before
-the first document, `flush` does not wait for them or raise for what they
-missed unless asked to by name, and their losses are logged at INFO. Their
-lags and losses are tracked and served as metrics like everyone else's. Start
-such a Consumer with `bluesky-0mq-proxy2-consumer --optional`, which connects
-to the second socket. The Producer warns if a Consumer was started as optional
-and it is not in `optional_consumers`, or the other way around.
+throughput when nobody is subscribed). When such a Consumer's queue is full,
+the Proxy drops the message for it and moves on. The Producer takes their names
+in `optional_consumers`. It does not wait for them before the first document,
+`flush` does not wait for them or raise for what they missed unless asked to by
+name, and their losses are logged at INFO. Their lags and losses are tracked
+and served as metrics like everyone else's. Start such a Consumer with
+`bluesky-0mq-proxy2-consumer --optional`, which connects to it.
+The Producer warns if a Consumer was started as optional and it is not in
+`optional_consumers`, or the other way around.
 
 Dropping is per message, so an optional Consumer that falls behind may get an
 `event` without its `descriptor`, or a `stop` without its `start`. Its
@@ -196,8 +214,8 @@ increment or two per message; the Consumer also times each callback.
   sent; how often and for how long sends were blocked by backpressure (time
   the RunEngine could not proceed); how often and for how long `flush` waited;
   how long the first document waited for the Consumers to connect.
-- Proxy: messages and bytes forwarded; how long it has been blocked sending to
-  a Consumer whose queue is full, now and in total.
+- Proxy: messages and bytes forwarded; how long it has been blocked sending
+  to each required Consumer (queue full, or disconnected), now and in total.
 - Consumer: documents processed by name; a histogram of callback durations;
   documents it did not receive (by `seq`, so exact, unlike the Producer's
   upper bound); documents its callback raised on; checkpoints confirmed.
@@ -208,28 +226,30 @@ A method on the Producer can send a CHECKPOINT message via its PUSH socket
 and block until it receives an echo via its PULL socket from all or from
 select Consumers.
 
-A PUB socket delivers nothing to a Consumer that has not subscribed yet. So
-before sending the first document, the Producer waits until every Consumer
-has confirmed a CHECKPOINT. To do this ahead of time, and fail early if a
-Consumer is missing, call `wait_for_consumers`.
+The Proxy holds documents for a required Consumer that has not connected
+yet, so none are lost to a late start. Still, before sending the first
+document, the Producer waits until every required Consumer has confirmed a
+CHECKPOINT, catching a missing or misnamed Consumer before data flows. To do
+this ahead of time, call `wait_for_consumers`.
 
 ### Loss detection
 
-Documents missed by a Consumer are gone: there is no replay. The Producer can still
-notice that a Consumer missed some, and say so instead of letting `flush`
+Documents missed by a Consumer are gone: there is no replay. The Producer can
+still notice that a Consumer missed some, and say so instead of letting `flush`
 report success. It detects four cases:
 
-**A Consumer restarts.** Suppose Consumer B confirmed checkpoint 5, then
-crashed. The Producer kept sending (to the other Consumers), and the Proxy
-discarded B's share. B comes back, with a new instance id, and the first
+**A Consumer restarts.** Suppose required Consumer B confirmed checkpoint 5,
+then crashed. The messages already queued for B are dropped with its
+connection; later ones wait. B comes back, with a new instance id, and the first
 message it receives has `seq` 80. B puts 80 in `before` of its next
 confirmation. The Producer sees a new instance id for B, looks up the `seq` at
 checkpoint 5 (say 60), and concludes that B may have missed documents 61 to
 80, that is, 20 documents. ("May have" means B could have received some of 61 to 80
 before it crashed, so this is an upper bound.)
 
-**A Consumer connects late.** Same as above, with no previous instance: the
-documents sent before the Consumer connected are counted as missed.
+**An optional Consumer connects late.** Same as above, with no previous
+instance: the documents sent before it subscribed are counted as missed.
+(Documents for a required Consumer wait, so a late start loses nothing.)
 
 **Documents are lost in transit** (for instance, the Proxy restarts). Each
 document's `seq` is one more than the previous one's, so the Consumer notices a
@@ -279,8 +299,8 @@ needs the `otel` extra). `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER` and
 
 ### Transport
 
-For minimum latency, IPC transport should be used between the Producer and the
-Proxy. That is, the Producer and the Proxy should run in the same host (or k8s
+For minimum latency, IPC transport should be used between the Producer, the
+Wrapper, and the Proxy. That is, they should run in the same host (or k8s
 Pod).
 
 It may be best to use IPC between the Proxy and its Consumers as well, for
@@ -297,7 +317,7 @@ repository and become a recommended successor to the old `bluesky-0mq-proxy`.
 Start the Proxy and a Consumer, each in its own terminal:
 
 ```sh
-uv run bluesky-0mq-proxy2
+uv run bluesky-0mq-proxy2 --required stdout
 uv run bluesky-0mq-proxy2-consumer
 ```
 

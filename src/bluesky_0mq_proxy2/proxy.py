@@ -12,8 +12,8 @@ from .metrics import Metric
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
 
-# Milliseconds a send to Consumers may block before the Proxy checks for a
-# request to stop.
+# Milliseconds a send to a required Consumer may block before the Proxy
+# checks for a request to stop.
 SEND_TIMEOUT = 100
 # Under a steady stream of messages, how many to forward between checks for
 # a request to stop.
@@ -23,64 +23,94 @@ STOP_CHECK_INTERVAL = 1000
 class Proxy:
     """Forward messages from a Producer to any number of Consumers.
 
-    Binds a PULL socket for the Producer and a PUB socket for Consumers. The
-    PUB socket does not drop messages: when any Consumer's queue is full, the
-    Proxy stops reading, and the Producer eventually blocks (backpressure).
-    A second PUB socket, for optional Consumers, drops instead, so that they
-    never hold up the RunEngine.
+    Binds a PULL socket for the Producer and a ROUTER socket for the required
+    Consumers, which connect with their name as the routing identity. Every
+    message is sent to every required name. While one's queue is full, or it
+    is not connected, the Proxy stops forwarding, and the Producer eventually
+    blocks (backpressure). A PUB socket, for optional Consumers, drops
+    instead, so that they never hold up the RunEngine.
 
     Parameters
     ----------
     pull_address : str
         Address to bind the PULL socket to, for the Producer, such as
         `"ipc:///tmp/bluesky-0mq-proxy2-in"`.
-    pub_address : str
-        Address to bind the PUB socket to, for Consumers.
+    router_address : str
+        Address to bind the ROUTER socket to, for required Consumers.
+    required : iterable of str, optional
+        Names of the required Consumers (0...N). One process per name: a
+        newcomer with the same name takes the stream over. By default, none.
     hwm : int, optional
-        High-water mark, in messages, of each socket. Messages are also buffered
-        elsewhere (other sockets, the kernel), so this does not bound the total number held.
+        High-water mark, in messages, of each socket (per Consumer, on the
+        ROUTER socket). Messages are also buffered elsewhere (other sockets,
+        the kernel), so this does not bound the total number held.
     linger : float, optional
         Seconds allowed at shutdown to forward messages already received and
         deliver them to Consumers. Anything left after that is discarded.
     pub_optional_address : str, optional
-        Address to bind a second PUB socket to, for optional Consumers (see
-        `Producer`). Every message goes to both. By default, none.
+        Address to bind a PUB socket to, for optional Consumers (see
+        `Producer`). Every message goes there too. By default, none.
 
     Examples
     --------
     Run until another thread calls `proxy.stop()`.
 
-    >>> proxy = Proxy("ipc:///tmp/in", "ipc:///tmp/out")
+    >>> proxy = Proxy("ipc:///tmp/in", "ipc:///tmp/out", ["tiled-writer"])
     >>> proxy.start()  # blocks
 
-    Serve its metrics (messages forwarded, time blocked) to Prometheus with
-    `MetricsServer(proxy, port=9100)` from `bluesky_0mq_proxy2.metrics`, before `start`.
+    Serve its metrics (messages forwarded, time blocked per Consumer) to
+    Prometheus with `MetricsServer(proxy, port=9100)` from
+    `bluesky_0mq_proxy2.metrics`, before `start`.
     """
 
-    def __init__(self, pull_address, pub_address, hwm=1000, linger=5.0, pub_optional_address=None):
+    def __init__(
+        self,
+        pull_address,
+        router_address,
+        required=(),
+        hwm=1000,
+        linger=5.0,
+        pub_optional_address=None,
+    ):
+        if isinstance(required, str):
+            raise TypeError("required must be an iterable of names, not a str")
+        self.required = tuple(dict.fromkeys(required))  # Deduplicated, in order.
+        if any(not name for name in self.required):
+            raise ValueError("Consumer names must not be empty")
         self.pull_address = pull_address
-        self.pub_address = pub_address
+        self.router_address = router_address
         self.pub_optional_address = pub_optional_address
         self.hwm = hwm
         self.linger = linger
+        self._identities = {name: name.encode() for name in self.required}
         self._ctx = zmq.Context()
         self._control_address = f"inproc://control-{id(self)}"
-        self._pending = None  # Frames received but not yet sent to Consumers
+        self._pending = None  # Frames received but not yet sent to every required Consumer
+        self._unsent = []  # Required names the pending message has not reached
         self._forwarded = 0  # Messages and bytes forwarded
         self._bytes = 0
-        self._blocked_since = None  # Monotonic time the pending send first failed
-        self._blocked_seconds = 0.0  # Total time spent blocked sending
+        self._blocked_since = {}  # Name -> monotonic time its pending send first failed
+        self._blocked_seconds = dict.fromkeys(self.required, 0.0)
+        # Name -> whether it was connected at the last send to it. False
+        # until the first send succeeds.
+        self._connected = dict.fromkeys(self.required, False)
+        self._warned_senders = set()
         try:
             self._pull = self._ctx.socket(zmq.PULL)
             self._pull.set_hwm(hwm)
             self._pull.bind(pull_address)
 
-            self._pub = self._ctx.socket(zmq.PUB)
-            self._pub.set_hwm(hwm)
-            # For backpressure, block instead of dropping when a Consumer's queue is full.
-            self._pub.setsockopt(zmq.XPUB_NODROP, 1)
-            self._pub.sndtimeo = SEND_TIMEOUT
-            self._pub.bind(pub_address)
+            self._router = self._ctx.socket(zmq.ROUTER)
+            self._router.set_hwm(hwm)
+            # For backpressure, fail rather than drop when a Consumer is
+            # absent (EHOSTUNREACH) or its queue is full (EAGAIN).
+            self._router.setsockopt(zmq.ROUTER_MANDATORY, 1)
+            # A Consumer that reconnects takes its name over from a stale
+            # connection (a crashed predecessor the TCP stack has not hung
+            # up on yet).
+            self._router.setsockopt(zmq.ROUTER_HANDOVER, 1)
+            self._router.sndtimeo = SEND_TIMEOUT
+            self._router.bind(router_address)
 
             # For optional Consumers: a PUB that drops (the default) when a
             # Consumer's queue is full, so sending to it never blocks.
@@ -95,6 +125,12 @@ class Proxy:
         except BaseException:
             self._ctx.destroy(linger=0)
             raise
+        # While every unsent Consumer is absent: wake on a stop request, or
+        # on ROUTER input, which must be drained so that the poll does not
+        # return at once forever.
+        self._blocked_poller = zmq.Poller()
+        self._blocked_poller.register(self._control, zmq.POLLIN)
+        self._blocked_poller.register(self._router, zmq.POLLIN)
 
     def start(self):
         """Forward messages until `stop` is called, then shut down.
@@ -103,9 +139,10 @@ class Proxy:
         started again.
         """
         logger.info(
-            "Proxy started: pull=%s pub=%s pub_optional=%s hwm=%d linger=%.1fs",
+            "Proxy started: pull=%s router=%s required=%s pub_optional=%s hwm=%d linger=%.1fs",
             self.pull_address,
-            self.pub_address,
+            self.router_address,
+            list(self.required),
             self.pub_optional_address,
             self.hwm,
             self.linger,
@@ -133,10 +170,9 @@ class Proxy:
             pass  # The context is terminating or terminated.
 
     def _forward(self):
-        # Not zmq.proxy_steerable: with NODROP, its send to a stalled
-        # Consumer blocks indefinitely and the control socket goes unread.
-        poller = zmq.Poller()
+        poller = zmq.Poller()  # While idle: wake on input or a stop request.
         poller.register(self._pull, zmq.POLLIN)
+        poller.register(self._router, zmq.POLLIN)
         poller.register(self._control, zmq.POLLIN)
         since_control_check = 0
         while True:
@@ -149,43 +185,111 @@ class Proxy:
                 except zmq.Again:
                     events = dict(poller.poll())
                     since_control_check = 0
+                    if self._router in events:
+                        self._drain_router()
                     if self._control in events and self._stop_requested():
                         return
                     continue
                 since_control_check += 1
                 if since_control_check >= STOP_CHECK_INTERVAL:
                     since_control_check = 0
+                    self._drain_router()
                     if self._stop_requested():
                         return
-            try:
-                self._pub.send_multipart(self._pending, copy=False)
-            except zmq.Again:
-                # A Consumer's queue is full. Keep trying, but notice stop().
-                if self._blocked_since is None:
-                    self._blocked_since = time.monotonic()
+            if not self._send_pending():
+                # A Consumer's queue is full, or it is not connected. Keep
+                # trying, but notice stop().
                 if self._stop_requested():
                     return
-            else:
-                self._count_forwarded()
 
     def _receive(self, flags=0):
         """Take the next message, and send it to optional Consumers at once."""
         self._pending = self._pull.recv_multipart(copy=False, flags=flags)
+        self._unsent = list(self.required)
         if self._pub_optional is not None:
             self._pub_optional.send_multipart(self._pending, copy=False)
 
+    def _send_pending(self):
+        """Send the pending message to the required Consumers it has not reached.
+
+        Tries each once without blocking. If any remain, waits up to
+        SEND_TIMEOUT: on one whose queue is full, by letting the send block
+        until there is room; with only absent ones, on the control socket.
+        Returns whether the message has now reached every required Consumer,
+        counting and clearing it if so.
+        """
+        self._unsent = [n for n in self._unsent if not self._try_send(n, flags=zmq.NOBLOCK)]
+        if self._unsent:
+            name = next((n for n in self._unsent if self._connected[n]), None)
+            if name is not None:
+                if self._try_send(name):  # Blocks up to the socket's sndtimeo.
+                    self._unsent.remove(name)
+            else:
+                events = dict(self._blocked_poller.poll(SEND_TIMEOUT))
+                if self._router in events:
+                    self._drain_router()
+        if self._unsent:
+            return False
+        self._count_forwarded()
+        return True
+
+    def _try_send(self, name, flags=0):
+        """Try to send the pending message to one Consumer; say whether it took it."""
+        try:
+            self._router.send_multipart(
+                [self._identities[name], *self._pending], flags=flags, copy=False
+            )
+        except zmq.Again:  # Connected, but its queue is full.
+            self._mark_blocked(name, connected=True)
+            return False
+        except zmq.ZMQError as error:
+            if error.errno != zmq.EHOSTUNREACH:  # Not connected.
+                raise
+            self._mark_blocked(name, connected=False)
+            return False
+        self._connected[name] = True
+        since = self._blocked_since.pop(name, None)
+        if since is not None:
+            self._blocked_seconds[name] += time.monotonic() - since
+        return True
+
+    def _mark_blocked(self, name, connected):
+        self._connected[name] = connected
+        if name not in self._blocked_since:
+            self._blocked_since[name] = time.monotonic()
+            logger.info(
+                "Waiting for Consumer %r, which is %s",
+                name,
+                "connected but not keeping up" if connected else "not connected",
+            )
+
     def _count_forwarded(self):
-        if self._blocked_since is not None:
-            self._blocked_seconds += time.monotonic() - self._blocked_since
-            self._blocked_since = None
         self._forwarded += 1
         self._bytes += sum(len(frame) for frame in self._pending)
         self._pending = None
 
+    def _drain_router(self):
+        # Consumers have nothing to say to the Proxy; discard stray messages.
+        while True:
+            try:
+                frames = self._router.recv_multipart(zmq.NOBLOCK)
+            except zmq.Again:
+                return
+            identity = bytes(frames[0]) if frames else b""
+            if identity not in self._warned_senders:
+                self._warned_senders.add(identity)
+                logger.warning("Discarding unexpected message from Consumer %r", identity)
+
     def metrics(self):
         """Return this Proxy's metrics, a list of `bluesky_0mq_proxy2.metrics.Metric`."""
-        blocked_since = self._blocked_since  # Read once: another thread may clear it.
-        blocked_now = 0.0 if blocked_since is None else time.monotonic() - blocked_since
+        now = time.monotonic()
+        # Copy: the forwarding thread mutates these.
+        blocked_since = dict(self._blocked_since)
+        blocked_seconds = dict(self._blocked_seconds)
+        connected = dict(self._connected)
+
+        def per_consumer(values):
+            return [("", {"consumer": name}, value) for name, value in sorted(values.items())]
 
         def single(value):
             return [("", {}, value)]
@@ -194,27 +298,40 @@ class Proxy:
             Metric(
                 "proxy_messages_forwarded_total",
                 "counter",
-                "Messages forwarded from the Producer to Consumers.",
+                "Messages forwarded to every required Consumer.",
                 single(self._forwarded),
             ),
             Metric(
                 "proxy_bytes_forwarded_total",
                 "counter",
-                "Bytes forwarded from the Producer to Consumers.",
+                "Bytes forwarded to every required Consumer.",
                 single(self._bytes),
             ),
             Metric(
                 "proxy_send_blocked_seconds_total",
                 "counter",
-                "Seconds spent blocked sending to Consumers because one of "
-                "their queues was full.",
-                single(self._blocked_seconds),
+                "Seconds spent blocked sending to the Consumer because its "
+                "queue was full or it was not connected.",
+                per_consumer(blocked_seconds),
             ),
             Metric(
                 "proxy_send_blocked_seconds",
                 "gauge",
-                "Seconds the current send has been blocked; 0 if not blocked.",
-                single(blocked_now),
+                "Seconds the current send to the Consumer has been blocked; "
+                "0 if not blocked.",
+                per_consumer(
+                    {
+                        name: now - blocked_since[name] if name in blocked_since else 0.0
+                        for name in self.required
+                    }
+                ),
+            ),
+            Metric(
+                "proxy_consumer_connected",
+                "gauge",
+                "Whether the Consumer was connected at the last send to it "
+                "(0 before the first).",
+                per_consumer({name: int(up) for name, up in connected.items()}),
             ),
         ]
 
@@ -238,20 +355,20 @@ class Proxy:
 
         forwarded = 0
         timed_out = False
-        try:
-            while remaining_ms() and (self._pending is not None or self._pull.poll(0)):
-                if self._pending is None:
-                    self._receive()
-                self._pub.sndtimeo = remaining_ms()
-                self._pub.send_multipart(self._pending, copy=False)
-                self._count_forwarded()
-                forwarded += 1
-        except zmq.Again:
-            timed_out = True
+        while self._pending is not None or self._pull.poll(0):
+            if self._pending is None:
+                self._receive()
+            while not self._send_pending():
+                if not remaining_ms():
+                    timed_out = True
+                    break
+            if timed_out:
+                break
+            forwarded += 1
         if timed_out or self._pending is not None or self._pull.poll(0):
             logger.warning(
                 "Shutdown timed out after %.1fs; discarding messages not yet "
-                "forwarded (a Consumer may be stalled)",
+                "forwarded (a Consumer may be stalled or gone)",
                 self.linger,
             )
         logger.info("Forwarded %d messages received before shutdown", forwarded)
@@ -259,7 +376,7 @@ class Proxy:
         self._control.close(linger=0)
         if self._pub_optional is not None:
             self._pub_optional.close(linger=remaining_ms())
-        self._pub.close(linger=remaining_ms())
+        self._router.close(linger=remaining_ms())
         self._ctx.term()
         logger.info("Proxy stopped")
 
@@ -276,9 +393,17 @@ def main():
         help="address to bind for the Producer (default: %(default)s)",
     )
     parser.add_argument(
-        "--pub",
+        "--router",
         default="ipc:///tmp/bluesky-0mq-proxy2-out",
-        help="address to bind for Consumers (default: %(default)s)",
+        help="address to bind for required Consumers (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--required",
+        action="append",
+        default=[],
+        metavar="NAMES",
+        help="comma-separated names of the required Consumers; may be "
+        "repeated (default: none)",
     )
     parser.add_argument(
         "--pub-optional",
@@ -304,7 +429,8 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
-    proxy = Proxy(args.pull, args.pub, args.hwm, args.linger, args.pub_optional)
+    required = [name for chunk in args.required for name in chunk.split(",") if name]
+    proxy = Proxy(args.pull, args.router, required, args.hwm, args.linger, args.pub_optional)
     server = metrics.serve_from_arguments(proxy, args)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: proxy.stop())

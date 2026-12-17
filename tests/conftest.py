@@ -25,7 +25,8 @@ def run(producer, n_events):
 
 @pytest.fixture
 def addrs():
-    """IPC addresses: Proxy in (pull), Proxy out (pub), and confirmations (ack).
+    """IPC addresses: Proxy in (pull), Proxy out (router, pub_optional), and
+    confirmations (ack).
 
     Not under pytest's tmp_path: Unix socket paths are limited to about 100
     bytes (macOS), which its nested directories exceed.
@@ -33,7 +34,7 @@ def addrs():
     directory = tempfile.mkdtemp(prefix="0mq-")
     yield SimpleNamespace(
         pull=f"ipc://{directory}/pull",
-        pub=f"ipc://{directory}/pub",
+        router=f"ipc://{directory}/router",
         pub_optional=f"ipc://{directory}/pub-optional",
         ack=f"ipc://{directory}/ack",
     )
@@ -54,9 +55,9 @@ def start_proxy(addrs):
     """Start a Proxy in a thread. Returns (proxy, thread)."""
     started = []
 
-    def start(**kwargs):
+    def start(required=(), **kwargs):
         kwargs.setdefault("linger", 1.0)
-        proxy = Proxy(addrs.pull, addrs.pub, **kwargs)
+        proxy = Proxy(addrs.pull, addrs.router, required, **kwargs)
         thread = threading.Thread(target=proxy.start)
         thread.start()
         started.append((proxy, thread))
@@ -102,8 +103,8 @@ def spawn_consumer(spawn, addrs, tmp_path):
 
     def spawn_consumer(name, optional=False):
         path = tmp_path / f"{name}.out"
-        sub = addrs.pub_optional if optional else addrs.pub
-        args = ["--sub", sub, "--ack", addrs.ack, "--name", name]
+        proxy = addrs.pub_optional if optional else addrs.router
+        args = ["--proxy", proxy, "--ack", addrs.ack, "--name", name]
         if optional:
             args.append("--optional")
         with open(path, "a") as stdout:
@@ -132,7 +133,7 @@ def run_consumer(addrs):
     consumers = []
 
     def run_consumer(name, callback, hwm=1000):
-        consumer = Consumer(addrs.pub, addrs.ack, name, hwm=hwm)
+        consumer = Consumer(addrs.router, addrs.ack, name, hwm=hwm)
         thread = threading.Thread(target=consumer.run, args=(callback,), daemon=True)
         thread.start()
         consumers.append((consumer, thread))
@@ -157,7 +158,7 @@ def pipeline(start_proxy, spawn_consumer, make_producer, addrs):
         proxy_kwargs = dict(proxy_kwargs or {})
         if optional_consumers:
             proxy_kwargs["pub_optional_address"] = addrs.pub_optional
-        start_proxy(**proxy_kwargs)
+        start_proxy(required=tuple(names), **proxy_kwargs)
         consumers = {name: spawn_consumer(name) for name in names}
         consumers |= {name: spawn_consumer(name, optional=True) for name in optional_consumers}
         producer = make_producer(list(names), optional_consumers=optional_consumers, **producer_kwargs)

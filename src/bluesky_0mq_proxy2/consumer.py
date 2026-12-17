@@ -53,22 +53,30 @@ CALLBACK_BUCKETS = (0.001, 0.01, 0.1, 1.0, 10.0)
 class Consumer:
     """Receive documents from the Proxy and confirm checkpoints to the Producer.
 
+    A required Consumer connects a DEALER socket, with its name as the
+    routing identity, to the Proxy's ROUTER socket, which holds documents
+    for it while it is behind or away. One process per name: a newcomer
+    with the same name takes the stream over. An optional one connects a
+    SUB socket to the Proxy's PUB socket instead.
+
     Parameters
     ----------
-    sub_address : str
-        Address of the Proxy's PUB socket.
+    proxy_address : str
+        Address of the Proxy's ROUTER socket, or, with `optional`, of its
+        PUB socket.
     ack_address : str
         Address of the Producer's PULL socket, for checkpoint confirmations.
     name : str
         Name sent with each confirmation, so the Producer can tell Consumers
-        apart. Each running Consumer needs its own name.
+        apart, and claimed as the routing identity unless `optional`. Each
+        running Consumer needs its own name.
     hwm : int, optional
-        High-water mark of the SUB socket, in messages.
+        High-water mark of the receiving socket, in messages.
     optional : bool, optional
         Whether this Consumer is optional (named in the Producer's
-        `optional_consumers` and connected to the Proxy's second PUB
-        socket). Missed documents are then expected, and logged at INFO
-        rather than ERROR. The Producer warns if it disagrees.
+        `optional_consumers` and connected to the Proxy's PUB socket).
+        Missed documents are then expected, and logged at INFO rather
+        than ERROR. The Producer warns if it disagrees.
 
     Attributes
     ----------
@@ -86,8 +94,10 @@ class Consumer:
     from `bluesky_0mq_proxy2.metrics`.
     """
 
-    def __init__(self, sub_address, ack_address, name, hwm=1000, optional=False):
-        self.sub_address = sub_address
+    def __init__(self, proxy_address, ack_address, name, hwm=1000, optional=False):
+        if not name:
+            raise ValueError("name must not be empty")
+        self.proxy_address = proxy_address
         self.ack_address = ack_address
         self.name = name
         self.optional = optional
@@ -107,10 +117,14 @@ class Consumer:
         self._confirmed_total = 0
         self._stopping = threading.Event()
         self._ctx = zmq.Context()
-        self._sub = self._ctx.socket(zmq.SUB)
-        self._sub.set_hwm(hwm)
-        self._sub.subscribe(b"")
-        self._sub.connect(sub_address)
+        if optional:
+            self._socket = self._ctx.socket(zmq.SUB)
+            self._socket.subscribe(b"")
+        else:
+            self._socket = self._ctx.socket(zmq.DEALER)
+            self._socket.setsockopt(zmq.ROUTING_ID, name.encode())
+        self._socket.set_hwm(hwm)
+        self._socket.connect(proxy_address)
         self._ack = self._ctx.socket(zmq.PUSH)
         self._ack.connect(ack_address)
 
@@ -136,17 +150,18 @@ class Consumer:
             and `"context"` (whatever the Producer was given, possibly empty).
         """
         logger.info(
-            "Consumer %r started: sub=%s ack=%s instance=%s",
+            "Consumer %r started: proxy=%s ack=%s instance=%s optional=%s",
             self.name,
-            self.sub_address,
+            self.proxy_address,
             self.ack_address,
             self.instance,
+            self.optional,
         )
         try:
             while not self._stopping.is_set():
-                if not self._sub.poll(100):
+                if not self._socket.poll(100):
                     continue
-                frames = self._sub.recv_multipart()
+                frames = self._socket.recv_multipart()
                 try:
                     kind, header, payload = frames
                     header = json.loads(header)
@@ -180,7 +195,7 @@ class Consumer:
             attributes = {
                 "messaging.system": "zeromq",
                 "messaging.operation.type": "process",
-                "messaging.destination.name": self.sub_address,
+                "messaging.destination.name": self.proxy_address,
                 "messaging.message.body.size": len(payload),
                 "bluesky.document.name": name,
                 "bluesky_0mq_proxy2.consumer": self.name,
@@ -297,7 +312,7 @@ class Consumer:
             "lost": self._lost,
             "optional": self.optional,
         }
-        # Never block: a Consumer stuck here would stall the Proxy (NODROP)
+        # Never block: a required Consumer stuck here would stall the Proxy
         # and so the Producer. A dropped confirmation only shows up as lag.
         try:
             self._ack.send_multipart(
@@ -324,15 +339,16 @@ def main():
         "that may stop reading. Redirect it to a file instead.",
     )
     parser.add_argument(
-        "--sub",
-        help="address of the Proxy's PUB socket (default: "
-        "ipc:///tmp/bluesky-0mq-proxy2-out, or -out-optional with --optional)",
+        "--proxy",
+        help="address of the Proxy's ROUTER socket, or of its PUB socket with "
+        "--optional (default: ipc:///tmp/bluesky-0mq-proxy2-out, or "
+        "-out-optional with --optional)",
     )
     parser.add_argument(
         "--optional",
         action="store_true",
-        help="this Consumer is optional: connect to the Proxy's PUB socket for "
-        "optional Consumers by default, and expect to miss documents when behind",
+        help="this Consumer is optional: connect to the Proxy's PUB socket, "
+        "and expect to miss documents when behind",
     )
     parser.add_argument(
         "--ack",
@@ -349,7 +365,7 @@ def main():
         "--hwm",
         type=int,
         default=1000,
-        help="high-water mark of the SUB socket, in messages (default: %(default)s)",
+        help="high-water mark of the receiving socket, in messages (default: %(default)s)",
     )
     metrics.add_arguments(parser)
     args = parser.parse_args()
@@ -357,12 +373,12 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
-    if args.sub is None:
+    if args.proxy is None:
         suffix = "-optional" if args.optional else ""
-        args.sub = f"ipc:///tmp/bluesky-0mq-proxy2-out{suffix}"
+        args.proxy = f"ipc:///tmp/bluesky-0mq-proxy2-out{suffix}"
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     setup_from_env(service_name=f"bluesky-0mq-proxy2-consumer-{args.name}")
-    consumer = Consumer(args.sub, args.ack, args.name, args.hwm, optional=args.optional)
+    consumer = Consumer(args.proxy, args.ack, args.name, args.hwm, optional=args.optional)
     server = metrics.serve_from_arguments(consumer, args)
     try:
         consumer.run(print_envelope)

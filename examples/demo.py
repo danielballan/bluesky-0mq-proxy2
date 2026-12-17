@@ -2,7 +2,7 @@
 
 Start a Proxy and a Consumer first, each in its own terminal:
 
-    uv run bluesky-0mq-proxy2
+    uv run bluesky-0mq-proxy2 --required stdout
     uv run bluesky-0mq-proxy2-consumer
 
 then run this script:

@@ -82,7 +82,7 @@ def test_blocks_until_ready(missing, start_proxy, spawn_consumer, make_producer,
     going to nobody.
     """
     if missing != "proxy":
-        start_proxy()
+        start_proxy(required=("a",))
     # hwm=1: without a Proxy, the first handshake checkpoint fills the queue.
     producer = make_producer(["a"], hwm=1, warn_after=0.2, checkpoint_interval=0.1, max_lag=0.5)
     if missing == "dead-consumer":
@@ -103,7 +103,7 @@ def test_blocks_until_ready(missing, start_proxy, spawn_consumer, make_producer,
 
     # Once everything is up, the documents go out and all arrive.
     if missing == "proxy":
-        start_proxy()
+        start_proxy(required=("a",))
     consumer, output = spawn_consumer("a")
     sender.join(10)
     assert not sender.is_alive()
@@ -115,11 +115,16 @@ def test_blocks_until_ready(missing, start_proxy, spawn_consumer, make_producer,
     assert len(output.read_text().splitlines()) == 4
 
 
-def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_producer, caplog):
-    start_proxy()
+def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_producer, addrs, caplog):
+    # ghost is required of the Producer but not configured at the Proxy;
+    # intruder confirms (via the optional socket) without being configured
+    # at the Producer.
+    start_proxy(required=("a",), pub_optional_address=addrs.pub_optional)
     spawn_consumer("a")
-    spawn_consumer("intruder")
-    producer = make_producer(["a", "ghost"], warn_after=0.5, block_timeout=1.5)
+    spawn_consumer("intruder", optional=True)
+    producer = make_producer(
+        ["a", "ghost"], warn_after=0.5, block_timeout=1.5, checkpoint_interval=0.2
+    )
 
     # The first document waits for ghost, which never connects.
     with pytest.raises(BlockedError, match=r"\['ghost'\]"):
@@ -147,42 +152,50 @@ def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_produce
 
 
 def test_restarted_consumer_is_reported(pipeline, spawn_consumer, caplog):
-    # An optional Consumer alongside changes nothing for the required ones.
-    p = pipeline(["a", "b"], optional_consumers=["viewer"], checkpoint_interval=0.1)
+    p = pipeline(["a", "b"], proxy_kwargs={"hwm": 10}, hwm=10, checkpoint_interval=0.1)
     producer = p.producer
     b, b_output = p.consumers["b"]
     run(producer, 3)
     producer.flush(timeout=10)
 
-    # b dies. Documents keep flowing (to a), and are gone for b.
+    # b stalls until the queues fill, then dies: what was queued for it dies
+    # with it, and further documents wait for a Consumer named b.
+    b.send_signal(signal.SIGSTOP)
+    sender = Runner(run, producer, 2000)
+    sender.join(2)
+    assert sender.is_alive()  # Blocked on b.
     b.kill()
     b.wait(10)
-    run(producer, 3)
-    producer.flush(timeout=5, consumers=["a"])
-    with pytest.raises(TimeoutError, match=r"\['b'\]"):
-        producer.flush(timeout=0.5)
 
-    # b restarts. flush() does not pretend it has everything.
+    # b restarts: the run finishes, and flush() does not pretend that the
+    # documents queued for the dead instance arrived.
     b, _ = spawn_consumer("b")
-    with pytest.raises(DataLossError, match="'b' up to 5") as info:
+    sender.join(30)
+    assert not sender.is_alive()
+    assert sender.exception is None
+    with pytest.raises(DataLossError, match="'b' up to") as info:
         producer.flush(timeout=10)
-    assert info.value.losses == {"b": 5}
-    assert "Consumer 'b' restarted and may have missed 5 documents" in caplog.text
-    assert producer.losses() == {"a": 0, "b": 5, "viewer": 0}
+    lost = info.value.losses["b"]
+    assert lost > 0
+    assert f"Consumer 'b' restarted and may have missed {lost} documents" in caplog.text
+    assert producer.losses() == {"a": 0, "b": lost}
     # Reported once; from here on, b has everything sent since.
     producer.flush(timeout=5)
     run(producer, 3)
     producer.flush(timeout=5)
-    assert producer.losses() == {"a": 0, "b": 5, "viewer": 0}
+    assert producer.losses() == {"a": 0, "b": lost}
 
     b.send_signal(signal.SIGTERM)
     assert b.wait(10) == 0
-    assert len(b_output.read_text().splitlines()) == 5 + 5  # Runs 1 and 3
+    # Every document not printed by either instance was counted as lost.
+    assert len(b_output.read_text().splitlines()) == 5 + 2002 + 5 - lost
 
 
 def test_proxy_restart_is_reported(spawn, spawn_consumer, make_producer, addrs):
     """Documents in a Proxy that dies are lost, and the loss is accounted for."""
-    proxy_args = ["--pull", addrs.pull, "--pub", addrs.pub, "--hwm", "10"]
+    proxy_args = [
+        "--pull", addrs.pull, "--router", addrs.router, "--required", "a", "--hwm", "10",
+    ]
     proxy = spawn("proxy", *proxy_args)
     a, output = spawn_consumer("a")
     producer = make_producer(["a"], hwm=10, checkpoint_interval=0.1)

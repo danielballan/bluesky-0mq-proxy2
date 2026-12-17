@@ -65,7 +65,7 @@ class Producer:
     `flush` and `losses`, since the documents are not replayed.
 
     Consumers in `optional_consumers` never hold up the RunEngine: they
-    subscribe to the Proxy's second PUB socket, which drops what a full queue
+    subscribe to the Proxy's PUB socket, which drops what a full queue
     cannot take; the first document does not wait for them; and `flush` does
     not wait for them or raise for what they missed, unless asked to by name.
     Their lags and losses are still tracked, logged (at INFO) and served as
@@ -111,9 +111,9 @@ class Producer:
     max_lag : float, optional
         Seconds a required Consumer may lag (see `lags`) before sending
         blocks until it catches up, as under backpressure and subject to
-        `block_timeout`. Without it, a Consumer that dies does not hold up
-        the RunEngine, which runs on without it; the loss is reported only
-        by the `flush` after it restarts. By default, no limit.
+        `block_timeout`. Without it, a Consumer that dies or stalls holds
+        up sending only once the queues between them fill. By default,
+        no limit.
 
     Examples
     --------
@@ -257,10 +257,12 @@ class Producer:
     def wait_for_consumers(self, timeout=None):
         """Block until every required Consumer has confirmed a checkpoint.
 
-        The first document waits for this anyway, since a Consumer that has
-        not subscribed yet would miss it. Calling it beforehand fails early
-        (or not at all) rather than blocking the RunEngine. Optional
-        Consumers are not waited for; `flush` with their names does that.
+        The first document waits for this anyway: not for delivery (the
+        Proxy holds documents for a required Consumer that has not connected
+        yet) but to catch a missing or misnamed Consumer before data flows.
+        Calling it beforehand fails early (or not at all) rather than
+        blocking the RunEngine. Optional Consumers are not waited for;
+        `flush` with their names does that.
 
         Parameters
         ----------
@@ -538,9 +540,9 @@ class Producer:
                         "Waited %.0fs for Consumers %s: %s", elapsed, description, names
                     )
                     next_warning += self.warn_after
-                # A checkpoint reaches only the Consumers subscribed by then,
-                # and one that restarted needs a new one to confirm, so keep
-                # sending them.
+                # An optional Consumer receives only checkpoints sent after
+                # it subscribed, and one that restarted needs a fresh one to
+                # confirm, so keep sending them.
                 self._checkpoint_locked()
                 with self._condition:
                     self._condition.wait_for(lambda: not behind(), WAIT_INTERVAL)
@@ -704,8 +706,8 @@ class Producer:
             self._warned_role.add(name)
             logger.warning(
                 "Consumer %r is %s here but was not started as such. An optional "
-                "Consumer on the Proxy's blocking socket can hold up the RunEngine; "
-                "a required one on the other socket can miss documents.",
+                "Consumer connected as required can hold up the RunEngine; a "
+                "required one connected as optional can miss documents.",
                 name,
                 "optional" if optional else "required",
             )

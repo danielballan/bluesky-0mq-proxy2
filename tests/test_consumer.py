@@ -36,19 +36,14 @@ def wired(start_proxy, spawn_consumer, ctx, addrs):
     Returns a namespace with the Consumer `process` and `output` path, the
     `push` and `ack` sockets, and the Consumer's `first` confirmation.
     """
-    start_proxy()
+    start_proxy(required=("printer",))
     process, output = spawn_consumer("printer")
     ack = ctx.socket(zmq.PULL)
     ack.bind(addrs.ack)
     push = ctx.socket(zmq.PUSH)
     push.connect(addrs.pull)
-    # Checkpoints are dropped until the Consumer has subscribed.
-    for counter in range(1, 51):
-        checkpoint(push, 0, counter)
-        if ack.poll(200):
-            break
-    else:
-        raise AssertionError("Consumer never confirmed")
+    # The Proxy holds the checkpoint until the Consumer connects.
+    checkpoint(push, 0, 1)
     first = receive_ack(ack)
     return SimpleNamespace(process=process, output=output, push=push, ack=ack, first=first)
 

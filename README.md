@@ -180,15 +180,15 @@ exceptions from subscriptions by default, so the run fails instead of hanging.
 
 Some Consumers should never hold up acquisition: a live viewer, a debugging
 printer, an experimental writer. The Proxy has a PUB socket for them
-(`--pub-optional`, on by default). When such a Consumer's queue is full,
-the Proxy drops the message for it and moves on. The Producer takes their names
-in `optional_consumers`. It does not wait for them before the first document,
-`flush` does not wait for them or raise for what they missed unless asked to by
-name, and their losses are logged at INFO. Their lags and losses are tracked
-and served as metrics like everyone else's. Start such a Consumer with
-`bluesky-0mq-proxy2-consumer --optional`, which connects to it.
-The Producer warns if a Consumer was started as optional and it is not in
-`optional_consumers`, or the other way around.
+(on by default; `--no-pub-optional` turns it off). When such a Consumer's
+queue is full, the Proxy drops the message for it and moves on. The Producer
+takes their names in `optional_consumers`. It does not wait for them before
+the first document, `flush` does not wait for them or raise for what they
+missed unless asked to by name, and their losses are logged at INFO. Their
+lags and losses are tracked and served as metrics like everyone else's. Start
+such a Consumer with `bluesky-0mq-proxy2-consumer --optional`, which connects
+to it. The Producer warns if a Consumer was started as optional and it is not
+in `optional_consumers`, or the other way around.
 
 Dropping is per message, so an optional Consumer that falls behind may get an
 `event` without its `descriptor`, or a `stop` without its `start`. Its

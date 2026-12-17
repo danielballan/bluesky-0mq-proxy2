@@ -405,11 +405,20 @@ def main():
         help="comma-separated names of the required Consumers; may be "
         "repeated (default: none)",
     )
-    parser.add_argument(
+    optional = parser.add_mutually_exclusive_group()
+    optional.add_argument(
         "--pub-optional",
         default="ipc:///tmp/bluesky-0mq-proxy2-out-optional",
         help="address to bind for optional Consumers, which may miss messages "
         "but never block (default: %(default)s)",
+    )
+    optional.add_argument(
+        "--no-pub-optional",
+        dest="pub_optional",
+        action="store_const",
+        const=None,
+        default=argparse.SUPPRESS,
+        help="bind no socket for optional Consumers",
     )
     parser.add_argument(
         "--hwm",

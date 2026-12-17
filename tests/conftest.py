@@ -97,9 +97,11 @@ def spawn():
     """Run `python -m bluesky_0mq_proxy2.<module>`; clean up afterwards."""
     procs = []
 
-    def spawn(module, *args, stdout=subprocess.DEVNULL):
+    def spawn(module, *args, stdout=subprocess.DEVNULL, stderr=None):
         proc = subprocess.Popen(
-            [sys.executable, "-m", f"bluesky_0mq_proxy2.{module}", *args], stdout=stdout
+            [sys.executable, "-m", f"bluesky_0mq_proxy2.{module}", *args],
+            stdout=stdout,
+            stderr=stderr,
         )
         procs.append(proc)
         return proc

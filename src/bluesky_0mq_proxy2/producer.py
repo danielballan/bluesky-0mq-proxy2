@@ -543,13 +543,20 @@ class Producer:
                 # An optional Consumer receives only checkpoints sent after
                 # it subscribed, and one that restarted needs a fresh one to
                 # confirm, so keep sending them.
-                self._checkpoint_locked()
+                try:
+                    self._checkpoint_locked(
+                        limit=None if timeout is None else timeout - elapsed
+                    )
+                except BlockedError:
+                    if timeout is None or time.monotonic() - start < timeout:
+                        raise  # `block_timeout` ran out, not this wait.
+                    continue  # Raise as this wait timing out, above.
                 with self._condition:
                     self._condition.wait_for(lambda: not behind(), WAIT_INTERVAL)
                     names = behind()
             return time.monotonic() - start
 
-    def _checkpoint_locked(self, block=True):
+    def _checkpoint_locked(self, block=True, limit=None):
         with self._condition:
             self._counter += 1
             counter = self._counter
@@ -561,7 +568,7 @@ class Producer:
         frames = [b"checkpoint", self._header(seq), payload]
         try:
             if block:
-                self._send_locked(frames)
+                self._send_locked(frames, limit)
             else:
                 self._push.send_multipart(frames, flags=zmq.NOBLOCK)
         except BaseException as exc:
@@ -604,7 +611,8 @@ class Producer:
         """
         return self._sent.get(counter) or next(iter(self._sent.values()))
 
-    def _send_locked(self, frames):
+    def _send_locked(self, frames, limit=None):
+        """Send, blocking for at most `block_timeout` and `limit` seconds (None: no limit)."""
         if self._stopping.is_set():
             raise RuntimeError("Producer closed while sending")
         try:
@@ -614,18 +622,19 @@ class Producer:
         else:
             return
         # Blocked. Keep trying, as backpressure requires, but say so
-        # periodically, and give up on close() or after block_timeout. A span
+        # periodically, and give up on close() or after the timeout. A span
         # covers the time blocked.
+        timeout = min((t for t in (self.block_timeout, limit) if t is not None), default=None)
         start = time.monotonic()
         try:
             with tracer.start_as_current_span("bluesky_0mq_proxy2.blocked") as span:
-                self._retry_send(frames, span, start)
+                self._retry_send(frames, span, start, timeout)
         finally:
             with self._condition:
                 self._blocked_total += 1
                 self._blocked_seconds += time.monotonic() - start
 
-    def _retry_send(self, frames, span, start):
+    def _retry_send(self, frames, span, start, timeout):
         next_warning = self.warn_after
         while True:
             elapsed = time.monotonic() - start
@@ -636,7 +645,7 @@ class Producer:
             )
             if self._stopping.is_set():
                 raise RuntimeError("Producer closed while sending")
-            if self.block_timeout is not None and elapsed >= self.block_timeout:
+            if timeout is not None and elapsed >= timeout:
                 raise BlockedError(
                     f"Blocked sending to the Proxy for {elapsed:.0f}s; lags={lags}"
                 )
@@ -649,8 +658,8 @@ class Producer:
                 )
                 next_warning += self.warn_after
             wait = min(MAX_SEND_WAIT, next_warning - elapsed)
-            if self.block_timeout is not None:
-                wait = min(wait, self.block_timeout - elapsed)
+            if timeout is not None:
+                wait = min(wait, timeout - elapsed)
             self._push.sndtimeo = math.ceil(wait * 1000)
             try:
                 self._push.send_multipart(frames)

@@ -84,7 +84,7 @@ connect.
 ### Messages
 
 The Producer sends:
-- Bluesky documents
+- Bluesky documents, in an envelope with any context of its own
 - CHECKPOINT messages, containing a UUID4 (unique per process) and an
   incrementing counter
 
@@ -142,7 +142,8 @@ CHECKPOINT message carries:
 - Required Consumer:
   - Connects a DEALER socket, with its name as the routing identity, to
     receive messages from the Proxy. One process per name: a newcomer with
-    the same name takes the stream over (both see it as `seq` gaps).
+    the same name takes the stream over, and the one it displaced receives
+    nothing more, with no error.
   - Connects a PUSH socket to send delivery confirmations to the Producer
 
 - Optional Consumer:
@@ -176,8 +177,7 @@ exceptions from subscriptions by default, so the run fails instead of hanging.
 
 Some Consumers should never hold up acquisition: a live viewer, a debugging
 printer, an experimental writer. The Proxy has a PUB socket for them
-(`--pub-optional`, on by default; it costs the Proxy about 15% of its
-throughput when nobody is subscribed). When such a Consumer's queue is full,
+(`--pub-optional`, on by default). When such a Consumer's queue is full,
 the Proxy drops the message for it and moves on. The Producer takes their names
 in `optional_consumers`. It does not wait for them before the first document,
 `flush` does not wait for them or raise for what they missed unless asked to by
@@ -205,8 +205,8 @@ The Producer sends CHECKPOINT messages whether or not documents are flowing,
 so a Consumer that dies between runs shows up as lagging right away, not at
 the next run.
 
-All three components have metrics, served at `/metrics` by
-`bluesky_0mq_proxy2.metrics.MetricsServer` (the Proxy and the Consumer
+All four components have metrics, served at `/metrics` by
+`bluesky_0mq_proxy2.metrics.MetricsServer` (the Wrapper, Proxy and Consumer
 command lines take `--metrics-port`). Counting them costs an integer
 increment or two per message; the Consumer also times each callback.
 
@@ -215,6 +215,9 @@ increment or two per message; the Consumer also times each callback.
   sent; how often and for how long sends were blocked by backpressure (time
   the RunEngine could not proceed); how often and for how long `flush` waited;
   how long the first document waited for the Consumers to connect.
+- Wrapper: messages and bytes forwarded; documents wrapped, and documents
+  forwarded as they came because they could not be parsed; how long it has
+  been blocked sending to the Proxy, now and in total.
 - Proxy: messages and bytes forwarded; how long it has been blocked sending
   to each required Consumer (queue full, or disconnected), now and in total.
 - Consumer: documents processed by name; a histogram of callback durations;
@@ -335,7 +338,9 @@ Proxy and the Consumer with Ctrl+C.
 To put a Wrapper in the chain, start
 `uv run bluesky-0mq-proxy2-wrapper --context '{"team": "demo"}'` and point the
 demo at it: `uv run python examples/demo.py ipc:///tmp/bluesky-0mq-proxy2-wrap`.
-The Consumer then prints each document with the merged context.
+The demo Consumer prints only each document's name and content, not its
+context; started with `--metrics-port`, the Wrapper counts the eight
+documents in `wrapper_documents_wrapped_total`.
 
 To see the startup handshake, run the demo with the Proxy but no Consumer: it blocks
 before the first document, warning periodically, and proceeds once the Consumer is

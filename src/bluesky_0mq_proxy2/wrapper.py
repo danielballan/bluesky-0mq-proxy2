@@ -46,7 +46,8 @@ class Wrapper:
         Entries to merge into each document's `"context"`, or a zero-argument
         callable returning them, called per document (so a token can rotate).
         Every Consumer receives them, so they can carry signatures but must
-        not carry secrets. By default, none, and documents pass unchanged.
+        not carry secrets. By default, none: documents are still parsed and
+        re-serialized, with no entries added.
     hwm : int, optional
         High-water mark, in messages, of each socket.
     linger : float, optional

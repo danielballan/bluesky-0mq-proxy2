@@ -115,6 +115,31 @@ def test_blocks_until_ready(missing, start_proxy, spawn_consumer, make_producer,
     assert len(output.read_text().splitlines()) == 4
 
 
+def test_wait_for_consumers_times_out_while_send_is_blocked(start_proxy, make_producer):
+    """The timeout holds once the checkpoints held for an absent Consumer fill the queues."""
+
+    def blocked_sends():
+        (metric,) = [m for m in producer.metrics() if m.name == "blocked_total"]
+        return metric.samples[0][2]
+
+    start_proxy(required=("a",), hwm=1)
+    producer = make_producer(
+        ["a"], hwm=1, warn_after=100, block_timeout=0.2, checkpoint_interval=1000
+    )
+    # The Proxy holds checkpoints for the absent Consumer: send them until
+    # every queue is full, as happens by itself given time.
+    with pytest.raises(BlockedError, match="Blocked sending"):
+        while True:
+            producer.checkpoint()
+    producer.block_timeout = None  # The default: only `timeout` limits the wait.
+    before = blocked_sends()
+    start = time.monotonic()
+    with pytest.raises(BlockedError, match=r"to connect: \['a'\]"):
+        producer.wait_for_consumers(timeout=1)
+    assert time.monotonic() - start < 3
+    assert blocked_sends() > before  # The wait did end inside a blocked send.
+
+
 def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_producer, addrs, caplog):
     # ghost is required of the Producer but not configured at the Proxy;
     # intruder confirms (via the optional socket) without being configured

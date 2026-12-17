@@ -224,7 +224,8 @@ def test_restarted_consumer_is_reported(pipeline, spawn_consumer, caplog):
 def test_proxy_restart_is_reported(spawn, spawn_consumer, make_producer, addrs):
     """Documents in a Proxy that dies are lost, and the loss is accounted for."""
     proxy_args = [
-        "--pull", addrs.pull, "--router", addrs.router, "--required", "a", "--hwm", "10",
+        "--pull", addrs.pull, "--router", addrs.router, "--ack", addrs.ack,
+        "--required", "a", "--hwm", "10",
     ]
     proxy = spawn("proxy", *proxy_args)
     a, output = spawn_consumer("a")
@@ -308,6 +309,8 @@ def test_odd_confirmations(make_producer, ctx, addrs, caplog):
         push.send_multipart([b"checkpoint", json.dumps(ack).encode()])
 
     confirm("x", 0, consumer=["a"])  # Unhashable name: once, this killed the thread.
+    push.send_multipart([b"hello", b"[]"])  # Malformed hello and Proxy status.
+    push.send_multipart([b"proxy", b'{"required": [1], "waiting": {}}'])
     # Two Consumers both named a; x lost 4 documents, y none.
     for _ in range(3):
         confirm("x", 4)
@@ -320,3 +323,4 @@ def test_odd_confirmations(make_producer, ctx, addrs, caplog):
     assert producer.losses() == {"a": 4}
     assert "alternate between two instances" in caplog.text
     assert "Error handling confirmations" in caplog.text
+    assert caplog.text.count("Ignoring malformed confirmation") == 2

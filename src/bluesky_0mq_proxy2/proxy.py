@@ -1,6 +1,7 @@
 """A 0MQ proxy that forwards messages from a Producer to Consumers."""
 
 import argparse
+import json
 import logging
 import signal
 import time
@@ -18,6 +19,10 @@ SEND_TIMEOUT = 100
 # Under a steady stream of messages, how many to forward between checks for
 # a request to stop.
 STOP_CHECK_INTERVAL = 1000
+# Seconds between status reports to the Producer, and until the next attempt
+# when one is refused because no Producer is listening.
+STATUS_INTERVAL = 1.0
+STATUS_RETRY = 0.1
 
 
 class Proxy:
@@ -50,6 +55,12 @@ class Proxy:
     pub_optional_address : str, optional
         Address to bind a PUB socket to, for optional Consumers (see
         `Producer`). Every message goes there too. By default, none.
+    ack_address : str, optional
+        Address of the Producer's socket for checkpoint confirmations. Once
+        a second the Proxy reports there, as `[b"proxy", payload]`, the names
+        of its required Consumers and which of them it is waiting for, so
+        that the Producer can say what holds it up and warn when the names
+        it was given differ. By default, nothing is reported.
 
     Examples
     --------
@@ -71,6 +82,7 @@ class Proxy:
         hwm=1000,
         linger=5.0,
         pub_optional_address=None,
+        ack_address=None,
     ):
         if isinstance(required, str):
             raise TypeError("required must be an iterable of names, not a str")
@@ -80,8 +92,10 @@ class Proxy:
         self.pull_address = pull_address
         self.router_address = router_address
         self.pub_optional_address = pub_optional_address
+        self.ack_address = ack_address
         self.hwm = hwm
         self.linger = linger
+        self._next_status = 0.0  # Monotonic time the next status report is due
         self._identities = {name: name.encode() for name in self.required}
         self._ctx = zmq.Context()
         self._control_address = f"inproc://control-{id(self)}"
@@ -120,6 +134,14 @@ class Proxy:
                 self._pub_optional.set_hwm(hwm)
                 self._pub_optional.bind(pub_optional_address)
 
+            # Status reports are worth nothing late: with no Producer
+            # listening, they are refused rather than queued for the next.
+            self._status = None
+            if ack_address is not None:
+                self._status = self._ctx.socket(zmq.PUSH)
+                self._status.setsockopt(zmq.IMMEDIATE, 1)
+                self._status.connect(ack_address)
+
             self._control = self._ctx.socket(zmq.PULL)
             self._control.bind(self._control_address)
         except BaseException:
@@ -139,11 +161,13 @@ class Proxy:
         started again.
         """
         logger.info(
-            "Proxy started: pull=%s router=%s required=%s pub_optional=%s hwm=%d linger=%.1fs",
+            "Proxy started: pull=%s router=%s required=%s pub_optional=%s ack=%s "
+            "hwm=%d linger=%.1fs",
             self.pull_address,
             self.router_address,
             list(self.required),
             self.pub_optional_address,
+            self.ack_address,
             self.hwm,
             self.linger,
         )
@@ -183,7 +207,12 @@ class Proxy:
                 try:
                     self._receive(flags=zmq.NOBLOCK)
                 except zmq.Again:
-                    events = dict(poller.poll())
+                    self._report()
+                    # While idle, wake when the next status report is due.
+                    timeout = None
+                    if self._status is not None:
+                        timeout = max(1, int((self._next_status - time.monotonic()) * 1000))
+                    events = dict(poller.poll(timeout))
                     since_control_check = 0
                     if self._router in events:
                         self._drain_router()
@@ -194,13 +223,38 @@ class Proxy:
                 if since_control_check >= STOP_CHECK_INTERVAL:
                     since_control_check = 0
                     self._drain_router()
+                    self._report()
                     if self._stop_requested():
                         return
             if not self._send_pending():
                 # A Consumer's queue is full, or it is not connected. Keep
                 # trying, but notice stop().
+                self._report()
                 if self._stop_requested():
                     return
+
+    def _report(self):
+        """Tell the Producer, every STATUS_INTERVAL, whom the Proxy requires and awaits."""
+        if self._status is None:
+            return
+        now = time.monotonic()
+        if now < self._next_status:
+            return
+        self._next_status = now + STATUS_INTERVAL
+        status = {
+            "required": list(self.required),
+            "waiting": {
+                name: "queue full" if self._connected[name] else "not connected"
+                for name in self._blocked_since
+            },
+        }
+        try:
+            self._status.send_multipart(
+                [b"proxy", json.dumps(status).encode()], flags=zmq.NOBLOCK
+            )
+        except zmq.Again:
+            # No Producer is listening, or not yet: try again soon.
+            self._next_status = now + STATUS_RETRY
 
     def _receive(self, flags=0):
         """Take the next message, and send it to optional Consumers at once."""
@@ -374,6 +428,8 @@ class Proxy:
         logger.info("Forwarded %d messages received before shutdown", forwarded)
         self._pull.close(linger=0)
         self._control.close(linger=0)
+        if self._status is not None:
+            self._status.close(linger=0)
         if self._pub_optional is not None:
             self._pub_optional.close(linger=remaining_ms())
         self._router.close(linger=remaining_ms())
@@ -421,6 +477,13 @@ def main():
         help="bind no socket for optional Consumers",
     )
     parser.add_argument(
+        "--ack",
+        default="ipc:///tmp/bluesky-0mq-proxy2-ack",
+        help="address of the Producer's socket for checkpoint confirmations, "
+        "where the Proxy reports which Consumers it requires and is waiting "
+        "for (default: %(default)s)",
+    )
+    parser.add_argument(
         "--hwm",
         type=int,
         default=1000,
@@ -439,7 +502,9 @@ def main():
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     required = [name for chunk in args.required for name in chunk.split(",") if name]
-    proxy = Proxy(args.pull, args.router, required, args.hwm, args.linger, args.pub_optional)
+    proxy = Proxy(
+        args.pull, args.router, required, args.hwm, args.linger, args.pub_optional, args.ack
+    )
     server = metrics.serve_from_arguments(proxy, args)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: proxy.stop())

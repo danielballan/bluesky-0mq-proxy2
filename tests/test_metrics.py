@@ -161,8 +161,8 @@ def test_cli_serves_metrics(spawn, spawn_consumer, addrs, make_producer):
 
     proxy_port, consumer_port = free_port(), free_port()
     spawn(
-        "proxy", "--pull", addrs.pull, "--router", addrs.router, "--required", "a",
-        "--metrics-port", str(proxy_port),
+        "proxy", "--pull", addrs.pull, "--router", addrs.router, "--ack", addrs.ack,
+        "--required", "a", "--metrics-port", str(proxy_port),
     )
     spawn(
         "consumer", "--proxy", addrs.router, "--ack", addrs.ack, "--name", "a",

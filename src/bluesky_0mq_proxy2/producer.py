@@ -28,6 +28,9 @@ WAIT_INTERVAL = 0.2
 # Seconds each attempt to send may block, so that a blocked send notices
 # close() promptly.
 MAX_SEND_WAIT = 1.0
+# Seconds for which the Proxy's last status report is taken to still hold.
+# The Proxy reports every second.
+PROXY_STATUS_MAX_AGE = 5.0
 
 
 class BlockedError(TimeoutError):
@@ -84,7 +87,11 @@ class Producer:
     push_address : str
         Address of the Wrapper's PULL socket.
     ack_address : str
-        Address to bind for checkpoint confirmations from Consumers.
+        Address to bind for checkpoint confirmations from Consumers. The
+        Consumers and the Proxy also report there that they are running and
+        whom the Proxy requires and is waiting for; the Producer warns when
+        the Proxy's required Consumers differ from its own or two Consumers
+        share a name, and says what the Proxy is waiting for when it waits.
     consumers : iterable of str
         Names of the required Consumers. A Consumer that has not confirmed
         the latest checkpoint is lagging, even if it has never connected.
@@ -192,6 +199,14 @@ class Producer:
         self._warned_unknown = set()
         self._warned_duplicate = set()
         self._warned_role = set()
+        # From hellos. Consumer name -> the instance that appeared last, and
+        # those that appeared before it.
+        self._hello_newest = {}
+        self._hello_older = {}
+        # The Proxy's last status report: (monotonic time received, its
+        # required Consumers, Consumer name -> why it is waiting for it).
+        self._proxy_status = None
+        self._warned_proxy_required = set()
         self._last_checkpoint = time.monotonic()
         # Serializes use of the PUSH socket, which also keeps seq in step with
         # the order messages are sent in.
@@ -343,10 +358,15 @@ class Producer:
                     raise RuntimeError("Producer closed while flushing")
                 elapsed = time.monotonic() - start
                 if timeout is not None and elapsed >= timeout:
-                    raise TimeoutError(f"Consumers did not confirm in time: {behind}")
+                    raise TimeoutError(
+                        f"Consumers did not confirm in time: {behind}{self._proxy_hint(behind)}"
+                    )
                 if elapsed >= next_warning:
                     logger.warning(
-                        "flush has waited %.0fs for Consumers %s", elapsed, behind
+                        "flush has waited %.0fs for Consumers %s%s",
+                        elapsed,
+                        behind,
+                        self._proxy_hint(behind),
                     )
                     next_warning += self.warn_after
                 wake = next_warning if timeout is None else min(next_warning, timeout)
@@ -544,10 +564,15 @@ class Producer:
                 if timeout is not None and elapsed >= timeout:
                     raise BlockedError(
                         f"Waited {elapsed:.0f}s for Consumers {description}: {names}"
+                        f"{self._proxy_hint(names)}"
                     )
                 if elapsed >= next_warning:
                     logger.warning(
-                        "Waited %.0fs for Consumers %s: %s", elapsed, description, names
+                        "Waited %.0fs for Consumers %s: %s%s",
+                        elapsed,
+                        description,
+                        names,
+                        self._proxy_hint(names),
                     )
                     next_warning += self.warn_after
                 # An optional Consumer receives only checkpoints sent after
@@ -658,14 +683,16 @@ class Producer:
             if timeout is not None and elapsed >= timeout:
                 raise BlockedError(
                     f"Blocked sending to the Proxy for {elapsed:.0f}s; lags={lags}"
+                    f"{self._proxy_hint()}"
                 )
             if elapsed >= next_warning:
                 logger.warning(
                     "Blocked sending to the Proxy for %.0fs. Are the Wrapper and "
                     "the Proxy running? "
-                    "Are all Consumers keeping up? lags=%s",
+                    "Are all Consumers keeping up? lags=%s%s",
                     elapsed,
                     lags,
+                    self._proxy_hint(),
                 )
                 next_warning += self.warn_after
             wait = min(MAX_SEND_WAIT, next_warning - elapsed)
@@ -701,28 +728,42 @@ class Producer:
             self._push_lock.release()
 
     def _handle_confirmation(self, frames):
+        """Handle a message from a Consumer (confirmation or hello) or the Proxy (status)."""
         try:
             kind, payload = frames
-            if kind != b"checkpoint":
+            message = json.loads(payload)
+            if kind == b"proxy":
+                required = frozenset(message["required"])
+                waiting = dict(message["waiting"])
+                if not all(isinstance(n, str) for n in [*required, *waiting, *waiting.values()]):
+                    raise ValueError("names and reasons must be strings")
+            elif kind in (b"checkpoint", b"hello"):
+                name = message["consumer"]
+                instance = message["instance"]
+                if kind == b"checkpoint":
+                    counter = int(message["counter"])
+                    before = int(message["before"])
+                    lost = int(message["lost"])
+            else:
                 raise ValueError(f"unknown kind {kind!r}")
-            ack = json.loads(payload)
-            name = ack["consumer"]
-            instance = ack["instance"]
-            counter = int(ack["counter"])
-            before = int(ack["before"])
-            lost = int(ack["lost"])
         except (ValueError, KeyError, TypeError):
             logger.warning("Ignoring malformed confirmation %r", frames)
             return
-        if ack.get("uuid") != self.uuid:
+        if kind == b"proxy":
+            self._record_proxy_status(required, waiting)
+            return
+        if kind == b"checkpoint" and message.get("uuid") != self.uuid:
             return  # From before this Producer started.
         if name not in self.consumers:
             if name not in self._warned_unknown:
                 self._warned_unknown.add(name)
-                logger.warning("Ignoring confirmations from unknown Consumer %r", name)
+                logger.warning(
+                    "Ignoring unknown Consumer %r, which is not among this Producer's Consumers",
+                    name,
+                )
             return
         optional = name in self.optional
-        if bool(ack.get("optional")) != optional and name not in self._warned_role:
+        if bool(message.get("optional")) != optional and name not in self._warned_role:
             self._warned_role.add(name)
             logger.warning(
                 "Consumer %r is %s here but was not started as such. An optional "
@@ -732,11 +773,82 @@ class Producer:
                 "optional" if optional else "required",
             )
         with self._condition:
+            if kind == b"hello":
+                self._record_hello_locked(name, instance)
+                return
             if counter > self._counter:
                 logger.warning("Ignoring confirmation of unsent checkpoint %d", counter)
                 return
             self._record_locked(name, instance, counter, before, lost)
             self._condition.notify_all()
+
+    def _record_hello_locked(self, name, instance):
+        """Notice two Consumer processes running under one name.
+
+        A required Consumer displaced by a newer one with its name receives
+        nothing, so confirms nothing; it still says hello.
+        """
+        newest = self._hello_newest.get(name)
+        if instance == newest:
+            return
+        older = self._hello_older.setdefault(name, set())
+        if instance not in older:
+            # A process not heard from before: a restart, as far as this shows.
+            if newest is not None:
+                older.add(newest)
+            self._hello_newest[name] = instance
+        elif name not in self._warned_duplicate:
+            # One that appeared before the newest is still running.
+            self._warned_duplicate.add(name)
+            logger.warning(
+                "Two Consumers are running with the name %r (instances %s and %s). "
+                "Each needs its own name: a required Consumer is displaced by a "
+                "newer one with its name, and receives nothing more.",
+                name,
+                instance,
+                newest,
+            )
+
+    def _record_proxy_status(self, required, waiting):
+        with self._condition:
+            self._proxy_status = (time.monotonic(), required, waiting)
+        if required == self.required or required in self._warned_proxy_required:
+            return
+        self._warned_proxy_required.add(required)
+        problems = []
+        if missing := sorted(self.required - required):
+            problems.append(
+                f"{missing} are required here but not by the Proxy, which sends them nothing"
+            )
+        if extra := sorted(required - self.required):
+            problems.append(
+                f"{extra} are required by the Proxy but not here, and hold up every "
+                "Consumer when absent or behind"
+            )
+        logger.warning(
+            "The Proxy and this Producer disagree on the required Consumers: %s.",
+            "; ".join(problems),
+        )
+
+    def _proxy_hint(self, behind=()):
+        """What the Proxy last reported that bears on a wait, to append to a message.
+
+        Empty if the Proxy has not reported lately or has nothing to add.
+        """
+        with self._condition:
+            status = self._proxy_status
+        if status is None or time.monotonic() - status[0] > PROXY_STATUS_MAX_AGE:
+            return ""
+        _, required, waiting = status
+        clauses = []
+        if waiting:
+            reasons = ", ".join(f"{name!r} ({why})" for name, why in sorted(waiting.items()))
+            clauses.append(f"the Proxy is waiting for {reasons}")
+        if unsent := sorted(n for n in behind if n in self.required and n not in required):
+            clauses.append(
+                f"the Proxy sends nothing to {unsent}, not among its required Consumers"
+            )
+        return "".join(f"; {clause}" for clause in clauses)
 
     def _record_locked(self, name, instance, counter, before, lost):
         if instance not in self._instance_lost:

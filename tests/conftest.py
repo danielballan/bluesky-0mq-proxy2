@@ -59,6 +59,7 @@ def start_proxy(addrs):
 
     def start(required=(), **kwargs):
         kwargs.setdefault("linger", 1.0)
+        kwargs.setdefault("ack_address", addrs.ack)  # As the command line does.
         proxy = Proxy(addrs.pull, addrs.router, required, **kwargs)
         thread = threading.Thread(target=proxy.start)
         thread.start()

@@ -112,7 +112,10 @@ def test_stop_from_another_thread(stalled, start_proxy, ctx, addrs):
     ids=["consumer-keeping-up", "consumer-queue-full"],
 )
 def test_sigterm_delivers_queued_messages(spawn, ctx, addrs, dealer_hwm):
-    args = ["--pull", addrs.pull, "--router", addrs.router, "--required", "a", "--hwm", "10"]
+    args = [
+        "--pull", addrs.pull, "--router", addrs.router, "--ack", addrs.ack,
+        "--required", "a", "--hwm", "10",
+    ]
     proxy = spawn("proxy", *args)
     (sock,), push = connect(ctx, addrs, ["a"], hwm=10, dealer_hwm=dealer_hwm)
     for i in range(15):
@@ -131,7 +134,8 @@ def test_no_pub_optional(spawn, addrs, tmp_path):
     log = tmp_path / "proxy.log"
     with open(log, "w") as stderr:
         spawn(
-            "proxy", "--pull", addrs.pull, "--router", addrs.router, "--no-pub-optional",
+            "proxy", "--pull", addrs.pull, "--router", addrs.router, "--ack", addrs.ack,
+            "--no-pub-optional",
             stderr=stderr,
         )
     deadline = time.monotonic() + 10
@@ -149,8 +153,8 @@ def test_no_pub_optional(spawn, addrs, tmp_path):
 
 def test_sigterm_with_stalled_consumer_is_bounded_by_linger(spawn, ctx, addrs):
     args = [
-        "--pull", addrs.pull, "--router", addrs.router, "--required", "a",
-        "--hwm", "10", "--linger", "1",
+        "--pull", addrs.pull, "--router", addrs.router, "--ack", addrs.ack,
+        "--required", "a", "--hwm", "10", "--linger", "1",
     ]
     proxy = spawn("proxy", *args)
     (sock,), push = connect(ctx, addrs, ["a"], hwm=10)

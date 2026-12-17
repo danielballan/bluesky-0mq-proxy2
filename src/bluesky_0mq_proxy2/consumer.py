@@ -25,12 +25,6 @@ the Producer, where the payload is JSON with:
 - `lost`: how many documents this instance has missed since then (gaps in
   `seq`) or failed to process (the callback raised)
 - `optional`: whether this Consumer was started as optional
-
-Once a second, whether or not it is receiving anything, the Consumer also
-sends the Producer `[b"hello", payload]` with `consumer`, `instance` and
-`optional`, so that the Producer knows of a Consumer that is running but
-gets nothing: one the Proxy does not send to, or one displaced by another
-with its name.
 """
 
 import argparse
@@ -54,10 +48,6 @@ tracer = trace.get_tracer("bluesky_0mq_proxy2")
 
 # Upper bounds, in seconds, of the histogram of callback durations.
 CALLBACK_BUCKETS = (0.001, 0.01, 0.1, 1.0, 10.0)
-# Seconds between hello messages to the Producer, and until the next attempt
-# when one is refused because no Producer is listening.
-HELLO_INTERVAL = 1.0
-HELLO_RETRY = 0.1
 
 
 class Consumer:
@@ -65,9 +55,9 @@ class Consumer:
 
     A required Consumer connects a DEALER socket, with its name as the
     routing identity, to the Proxy's ROUTER socket, which holds documents
-    for it while it is behind or away. One process per name: a newcomer
-    with the same name takes the stream over. An optional one connects a
-    SUB socket to the Proxy's PUB socket instead.
+    for it while it is behind or away. One process per name: a second one
+    with a name in use is ignored and receives nothing. An optional one
+    connects a SUB socket to the Proxy's PUB socket instead.
 
     Parameters
     ----------
@@ -137,12 +127,6 @@ class Consumer:
         self._socket.connect(proxy_address)
         self._ack = self._ctx.socket(zmq.PUSH)
         self._ack.connect(ack_address)
-        # Hellos are worth nothing late: with no Producer listening, they
-        # are refused rather than queued for the next one.
-        self._hello = self._ctx.socket(zmq.PUSH)
-        self._hello.setsockopt(zmq.IMMEDIATE, 1)
-        self._hello.connect(ack_address)
-        self._next_hello = 0.0
 
     def run(self, callback):
         """Pass each document envelope to `callback` until `stop` or Ctrl+C.
@@ -175,7 +159,6 @@ class Consumer:
         )
         try:
             while not self._stopping.is_set():
-                self._say_hello()
                 if not self._socket.poll(100):
                     continue
                 frames = self._socket.recv_multipart()
@@ -203,21 +186,6 @@ class Consumer:
     def stop(self):
         """Ask `run` to return. Safe to call from another thread."""
         self._stopping.set()
-
-    def _say_hello(self):
-        """Tell the Producer, every HELLO_INTERVAL, that this process is running."""
-        now = time.monotonic()
-        if now < self._next_hello:
-            return
-        self._next_hello = now + HELLO_INTERVAL
-        hello = {"consumer": self.name, "instance": self.instance, "optional": self.optional}
-        try:
-            self._hello.send_multipart(
-                [b"hello", json.dumps(hello).encode()], flags=zmq.NOBLOCK
-            )
-        except zmq.Again:
-            # No Producer is listening, or not yet: try again soon.
-            self._next_hello = now + HELLO_RETRY
 
     def _process(self, callback, header, seq, payload):
         start = time.monotonic()

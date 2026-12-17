@@ -309,7 +309,7 @@ def test_odd_confirmations(make_producer, ctx, addrs, caplog):
         push.send_multipart([b"checkpoint", json.dumps(ack).encode()])
 
     confirm("x", 0, consumer=["a"])  # Unhashable name: once, this killed the thread.
-    push.send_multipart([b"hello", b"[]"])  # Malformed hello and Proxy status.
+    push.send_multipart([b"bogus", b"{}"])  # Unknown kind, and malformed Proxy status.
     push.send_multipart([b"proxy", b'{"required": [1], "waiting": {}}'])
     # Two Consumers both named a; x lost 4 documents, y none.
     for _ in range(3):

@@ -23,13 +23,13 @@ def checkpoint(push, seq, counter, producer=PRODUCER):
 
 
 def receive_ack(ack, timeout=5000):
-    """Return the next confirmation, skipping hellos and the Proxy's status."""
+    """Return the next confirmation, skipping the Proxy's status."""
     while True:
         assert ack.poll(timeout), "Consumer never confirmed"
         kind, payload = ack.recv_multipart()
         if kind == b"checkpoint":
             return json.loads(payload)
-        assert kind in (b"hello", b"proxy")
+        assert kind == b"proxy"
 
 
 @pytest.fixture

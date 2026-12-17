@@ -2,12 +2,13 @@
 
 The Proxy, the Producer and each Consumer are given Consumer names
 separately. The Proxy reports its required names, and whom it is waiting
-for, to the Producer; each Consumer says hello to it.
+for, to the Producer. A second Consumer with a name in use is ignored.
 """
 
 import time
 
 import pytest
+from conftest import run
 
 from bluesky_0mq_proxy2.producer import BlockedError
 
@@ -44,14 +45,21 @@ def test_consumer_the_producer_was_not_told_about(
     assert "['y'] are required by the Proxy but not here" in caplog.text
 
 
-def test_two_required_consumers_with_one_name(start_proxy, run_consumer, make_producer, caplog):
+def test_second_required_consumer_with_a_name_in_use_is_ignored(
+    start_proxy, run_consumer, make_producer
+):
+    """It cannot take the stream: the first one receives every document."""
     start_proxy(required=("a",))
-    run_consumer("a", ignore)
+    first, second = [], []
+    run_consumer("a", first.append)
     producer = make_producer(["a"])
     producer.wait_for_consumers(timeout=5)
-    assert "Two Consumers" not in caplog.text
-    run_consumer("a", ignore)  # Takes the stream over; the first goes on running.
-    deadline = time.monotonic() + 10
-    while "Two Consumers are running with the name 'a'" not in caplog.text:
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
+    run(producer, 1)
+    producer.flush(timeout=5)
+    run_consumer("a", second.append)
+    time.sleep(0.5)  # Connected by now, were it going to be sent anything.
+    run(producer, 1)
+    producer.flush(timeout=5)
+    assert [e["name"] for e in first] == ["start", "event", "stop"] * 2
+    assert second == []
+    assert producer.losses() == {"a": 0}

@@ -88,10 +88,9 @@ class Producer:
         Address of the Wrapper's PULL socket.
     ack_address : str
         Address to bind for checkpoint confirmations from Consumers. The
-        Consumers and the Proxy also report there that they are running and
-        whom the Proxy requires and is waiting for; the Producer warns when
-        the Proxy's required Consumers differ from its own or two Consumers
-        share a name, and says what the Proxy is waiting for when it waits.
+        Proxy also reports there whom it requires and is waiting for; the
+        Producer warns when the Proxy's required Consumers differ from its
+        own, and says what the Proxy is waiting for when it waits.
     consumers : iterable of str
         Names of the required Consumers. A Consumer that has not confirmed
         the latest checkpoint is lagging, even if it has never connected.
@@ -199,10 +198,6 @@ class Producer:
         self._warned_unknown = set()
         self._warned_duplicate = set()
         self._warned_role = set()
-        # From hellos. Consumer name -> the instance that appeared last, and
-        # those that appeared before it.
-        self._hello_newest = {}
-        self._hello_older = {}
         # The Proxy's last status report: (monotonic time received, its
         # required Consumers, Consumer name -> why it is waiting for it).
         self._proxy_status = None
@@ -728,7 +723,7 @@ class Producer:
             self._push_lock.release()
 
     def _handle_confirmation(self, frames):
-        """Handle a message from a Consumer (confirmation or hello) or the Proxy (status)."""
+        """Handle a confirmation from a Consumer, or the Proxy's status."""
         try:
             kind, payload = frames
             message = json.loads(payload)
@@ -737,13 +732,12 @@ class Producer:
                 waiting = dict(message["waiting"])
                 if not all(isinstance(n, str) for n in [*required, *waiting, *waiting.values()]):
                     raise ValueError("names and reasons must be strings")
-            elif kind in (b"checkpoint", b"hello"):
+            elif kind == b"checkpoint":
                 name = message["consumer"]
                 instance = message["instance"]
-                if kind == b"checkpoint":
-                    counter = int(message["counter"])
-                    before = int(message["before"])
-                    lost = int(message["lost"])
+                counter = int(message["counter"])
+                before = int(message["before"])
+                lost = int(message["lost"])
             else:
                 raise ValueError(f"unknown kind {kind!r}")
         except (ValueError, KeyError, TypeError):
@@ -752,7 +746,7 @@ class Producer:
         if kind == b"proxy":
             self._record_proxy_status(required, waiting)
             return
-        if kind == b"checkpoint" and message.get("uuid") != self.uuid:
+        if message.get("uuid") != self.uuid:
             return  # From before this Producer started.
         if name not in self.consumers:
             if name not in self._warned_unknown:
@@ -773,41 +767,11 @@ class Producer:
                 "optional" if optional else "required",
             )
         with self._condition:
-            if kind == b"hello":
-                self._record_hello_locked(name, instance)
-                return
             if counter > self._counter:
                 logger.warning("Ignoring confirmation of unsent checkpoint %d", counter)
                 return
             self._record_locked(name, instance, counter, before, lost)
             self._condition.notify_all()
-
-    def _record_hello_locked(self, name, instance):
-        """Notice two Consumer processes running under one name.
-
-        A required Consumer displaced by a newer one with its name receives
-        nothing, so confirms nothing; it still says hello.
-        """
-        newest = self._hello_newest.get(name)
-        if instance == newest:
-            return
-        older = self._hello_older.setdefault(name, set())
-        if instance not in older:
-            # A process not heard from before: a restart, as far as this shows.
-            if newest is not None:
-                older.add(newest)
-            self._hello_newest[name] = instance
-        elif name not in self._warned_duplicate:
-            # One that appeared before the newest is still running.
-            self._warned_duplicate.add(name)
-            logger.warning(
-                "Two Consumers are running with the name %r (instances %s and %s). "
-                "Each needs its own name: a required Consumer is displaced by a "
-                "newer one with its name, and receives nothing more.",
-                name,
-                instance,
-                newest,
-            )
 
     def _record_proxy_status(self, required, waiting):
         with self._condition:

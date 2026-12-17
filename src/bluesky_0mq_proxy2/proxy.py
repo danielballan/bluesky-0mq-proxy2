@@ -13,9 +13,14 @@ from .metrics import Metric
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
 
-# Milliseconds a send to a required Consumer may block before the Proxy
-# checks for a request to stop.
-SEND_TIMEOUT = 100
+# Milliseconds a send to a required Consumer whose queue is full may block
+# before the Proxy reads its ROUTER socket and checks for a request to stop.
+# Short, because a Consumer that died is only discarded when the socket is
+# read, and a replacement that connects before then is ignored as a duplicate.
+SEND_TIMEOUT = 5
+# Milliseconds between attempts to send to a required Consumer that is not
+# connected. Waiting for it, the Proxy polls the socket, which reads it.
+ABSENT_RETRY = 100
 # Under a steady stream of messages, how many to forward between checks for
 # a request to stop.
 STOP_CHECK_INTERVAL = 1000
@@ -44,7 +49,7 @@ class Proxy:
         Address to bind the ROUTER socket to, for required Consumers.
     required : iterable of str, optional
         Names of the required Consumers (0...N). One process per name: a
-        newcomer with the same name takes the stream over. By default, none.
+        second one with a name in use is ignored. By default, none.
     hwm : int, optional
         High-water mark, in messages, of each socket (per Consumer, on the
         ROUTER socket). Messages are also buffered elsewhere (other sockets,
@@ -119,10 +124,8 @@ class Proxy:
             # For backpressure, fail rather than drop when a Consumer is
             # absent (EHOSTUNREACH) or its queue is full (EAGAIN).
             self._router.setsockopt(zmq.ROUTER_MANDATORY, 1)
-            # A Consumer that reconnects takes its name over from a stale
-            # connection (a crashed predecessor the TCP stack has not hung
-            # up on yet).
-            self._router.setsockopt(zmq.ROUTER_HANDOVER, 1)
+            # No ROUTER_HANDOVER: a second Consumer with a name in use is
+            # ignored, so it cannot take the stream from the first.
             self._router.sndtimeo = SEND_TIMEOUT
             self._router.bind(router_address)
 
@@ -266,20 +269,24 @@ class Proxy:
     def _send_pending(self):
         """Send the pending message to the required Consumers it has not reached.
 
-        Tries each once without blocking. If any remain, waits up to
-        SEND_TIMEOUT: on one whose queue is full, by letting the send block
-        until there is room; with only absent ones, on the control socket.
+        Tries each once without blocking. If any remain, waits: on one whose
+        queue is full, by letting the send block until there is room, up to
+        SEND_TIMEOUT; with only absent ones, on the control socket, up to
+        ABSENT_RETRY.
         Returns whether the message has now reached every required Consumer,
         counting and clearing it if so.
         """
         self._unsent = [n for n in self._unsent if not self._try_send(n, flags=zmq.NOBLOCK)]
         if self._unsent:
+            # Reading the socket is what lets 0MQ finish discarding a dead
+            # Consumer's connection, and so accept its replacement.
+            self._drain_router()
             name = next((n for n in self._unsent if self._connected[n]), None)
             if name is not None:
                 if self._try_send(name):  # Blocks up to the socket's sndtimeo.
                     self._unsent.remove(name)
             else:
-                events = dict(self._blocked_poller.poll(SEND_TIMEOUT))
+                events = dict(self._blocked_poller.poll(ABSENT_RETRY))
                 if self._router in events:
                     self._drain_router()
         if self._unsent:

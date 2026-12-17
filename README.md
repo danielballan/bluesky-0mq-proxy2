@@ -75,18 +75,18 @@ flowchart TB
         RE[RunEngine] -- "(name, doc)" --> Producer
         Producer -- "PUSH → PULL<br/>documents, CHECKPOINT" --> Wrapper
         Wrapper -- "PUSH → PULL" --> Proxy
+        Proxy -- "ROUTER → DEALER<br/>by name" --> C1[Required Consumer A]
+        Proxy -- "PUB → SUB<br/>(drops when behind)" --> C2[Optional Consumer B]
+        C1 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Producer
+        C2 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Producer
+        Proxy -. "PUSH → PULL<br/>STATUS" .-> Producer
     end
-    Proxy -- "ROUTER → DEALER<br/>by name" --> C1[Required Consumer A]
-    Proxy -- "PUB → SUB<br/>(drops when behind)" --> C2[Optional Consumer B]
-    C1 -. "PUSH → PULL<br/>CHECKPOINT + name, HELLO" .-> Producer
-    C2 -. "PUSH → PULL<br/>CHECKPOINT + name, HELLO" .-> Producer
-    Proxy -. "PUSH → PULL<br/>STATUS" .-> Producer
 ```
 
-Solid arrows carry documents and CHECKPOINT messages; dotted arrows carry
-delivery confirmations and what the Consumers and the Proxy report about
-themselves. The Proxy binds its PULL, ROUTER, and PUB sockets; the Wrapper
-and the Producer bind their PULL sockets; all other sockets connect.
+Everything runs on one host. Solid arrows carry documents and CHECKPOINT
+messages; dotted arrows carry delivery confirmations and the Proxy's status.
+The Proxy binds its PULL, ROUTER, and PUB sockets; the Wrapper and the
+Producer bind their PULL sockets; all other sockets connect.
 
 ### Messages
 
@@ -105,8 +105,6 @@ The Consumer sends:
 - CHECKPOINT messages, confirming delivery of all messages up to that
   point by echoing the Producer's CHECKPOINT message along with
   a Consumer name for identification
-- HELLO messages, once a second, with its name and instance id, whether or
-  not it is receiving anything
 
 The Proxy sends, to the Producer:
 - STATUS messages, once a second, with the names of its required Consumers
@@ -124,8 +122,8 @@ Besides the Producer's UUID and counter and its own name, the Consumer's
 CHECKPOINT message carries:
 - an instance id, unique per Consumer process, so that the Producer can
   tell a restarted Consumer from one that kept running (each running
-  Consumer therefore needs its own name; the Producer warns when two are
-  running under one)
+  Consumer therefore needs its own name; the Producer warns when two
+  optional Consumers confirm under one)
 - `before`: the `seq` of the first message this Consumer process received
   from this Producer, that is, how many documents the Producer had sent
   before this Consumer process heard from it
@@ -147,8 +145,8 @@ CHECKPOINT message carries:
 
 - Producer:
   - Connects a PUSH socket to send messages to the Wrapper
-  - Binds a PULL socket to receive delivery confirmations and hellos from
-    Consumers, and the Proxy's status
+  - Binds a PULL socket to receive delivery confirmations from Consumers,
+    and the Proxy's status
 
 - Wrapper:
   - Binds a PULL socket to receive messages from the Producer
@@ -156,24 +154,22 @@ CHECKPOINT message carries:
 
 - Required Consumer:
   - Connects a DEALER socket, with its name as the routing identity, to
-    receive messages from the Proxy. One process per name: a newcomer with
-    the same name takes the stream over, and the one it displaced receives
-    nothing more, with no error of its own; the Producer warns.
-  - Connects PUSH sockets to send delivery confirmations and hellos to the
-    Producer
+    receive messages from the Proxy. One process per name: a second one
+    with a name in use is ignored and receives nothing.
+  - Connects a PUSH socket to send delivery confirmations to the Producer
 
 - Optional Consumer:
   - Connects a SUB socket to receive messages from the Proxy
-  - Connects PUSH sockets to send delivery confirmations and hellos to the
-    Producer
+  - Connects a PUSH socket to send delivery confirmations to the Producer
 
 ### Consumer names
 
 The Proxy and the Producer are each given the names of the required
-Consumers, and each Consumer its own. The Producer, which hears from all of
-them, reports the mistakes: it warns when the Proxy's required Consumers
-differ from its own, and when two Consumers are running under one name; and
-when it waits or times out, it says which Consumer the Proxy is waiting for.
+Consumers, and each Consumer its own. The Proxy tells the Producer its
+names and whom it is waiting for, so the Producer warns when the two lists
+differ and, when it waits or times out, says which Consumer the Proxy is
+waiting for. A second required Consumer with a name in use cannot take the
+stream from the first: the Proxy ignores it.
 
 ### Backpressure
 

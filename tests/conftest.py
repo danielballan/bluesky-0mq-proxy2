@@ -26,7 +26,7 @@ def run(producer, n_events):
 
 @pytest.fixture
 def addrs():
-    """IPC addresses: Proxy in (pull), Proxy out (router, pub_optional), and
+    """IPC addresses: Proxy in (pull), Proxy out (router, pub), and
     confirmations (ack).
 
     Not under pytest's tmp_path: Unix socket paths are limited to about 100
@@ -37,7 +37,7 @@ def addrs():
         wrap=f"ipc://{directory}/wrap",
         pull=f"ipc://{directory}/pull",
         router=f"ipc://{directory}/router",
-        pub_optional=f"ipc://{directory}/pub-optional",
+        pub=f"ipc://{directory}/pub",
         ack=f"ipc://{directory}/ack",
     )
     shutil.rmtree(directory, ignore_errors=True)
@@ -128,7 +128,7 @@ def spawn_consumer(spawn, addrs, tmp_path):
 
     def spawn_consumer(name, optional=False):
         path = tmp_path / f"{name}.out"
-        proxy = addrs.pub_optional if optional else addrs.router
+        proxy = addrs.pub if optional else addrs.router
         args = ["--proxy", proxy, "--ack", addrs.ack, "--name", name]
         if optional:
             args.append("--optional")
@@ -182,7 +182,7 @@ def pipeline(start_proxy, spawn_consumer, make_producer, addrs):
     def pipeline(names, optional_consumers=(), proxy_kwargs=None, **producer_kwargs):
         proxy_kwargs = dict(proxy_kwargs or {})
         if optional_consumers:
-            proxy_kwargs["pub_optional_address"] = addrs.pub_optional
+            proxy_kwargs["pub_address"] = addrs.pub
         start_proxy(required=tuple(names), **proxy_kwargs)
         consumers = {name: spawn_consumer(name) for name in names}
         consumers |= {name: spawn_consumer(name, optional=True) for name in optional_consumers}

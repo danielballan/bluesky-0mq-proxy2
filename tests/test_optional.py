@@ -12,7 +12,7 @@ from bluesky_0mq_proxy2.producer import DataLossError
 def test_absent_optional_consumer_does_not_hold_the_first_document(
     start_proxy, spawn_consumer, make_producer, caplog
 ):
-    start_proxy(required=("writer",), pub_optional_address=None)  # Not even a socket for it.
+    start_proxy(required=("writer",), pub_address=None)  # Not even a socket for it.
     spawn_consumer("writer")
     producer = make_producer(["writer"], optional_consumers=["viewer"], warn_after=0.2)
     run(producer, 3)  # Waits for writer only.

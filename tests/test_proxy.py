@@ -129,23 +129,23 @@ def test_sigterm_delivers_queued_messages(spawn, ctx, addrs, dealer_hwm):
     assert received == [b"%d" % i for i in range(15)]
 
 
-def test_no_pub_optional(spawn, addrs, tmp_path):
-    """--no-pub-optional starts the Proxy without a socket for optional Consumers."""
+def test_no_pub(spawn, addrs, tmp_path):
+    """--no-pub starts the Proxy without a socket for optional Consumers."""
     log = tmp_path / "proxy.log"
     with open(log, "w") as stderr:
         spawn(
             "proxy", "--pull", addrs.pull, "--router", addrs.router, "--ack", addrs.ack,
-            "--no-pub-optional",
+            "--no-pub",
             stderr=stderr,
         )
     deadline = time.monotonic() + 10
     while "Proxy started" not in log.read_text():
         assert time.monotonic() < deadline
         time.sleep(0.05)
-    assert "pub_optional=None" in log.read_text()
+    assert "pub=None" in log.read_text()
     # Not together with an address for it.
     both = spawn(
-        "proxy", "--pub-optional", addrs.pub_optional, "--no-pub-optional",
+        "proxy", "--pub", addrs.pub, "--no-pub",
         stderr=subprocess.DEVNULL,
     )
     assert both.wait(10) == 2

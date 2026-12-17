@@ -57,7 +57,7 @@ class Proxy:
     linger : float, optional
         Seconds allowed at shutdown to forward messages already received and
         deliver them to Consumers. Anything left after that is discarded.
-    pub_optional_address : str, optional
+    pub_address : str, optional
         Address to bind a PUB socket to, for optional Consumers (see
         `Producer`). Every message goes there too. By default, none.
     ack_address : str, optional
@@ -86,7 +86,7 @@ class Proxy:
         required=(),
         hwm=1000,
         linger=5.0,
-        pub_optional_address=None,
+        pub_address=None,
         ack_address=None,
     ):
         if isinstance(required, str):
@@ -96,7 +96,7 @@ class Proxy:
             raise ValueError("Consumer names must not be empty")
         self.pull_address = pull_address
         self.router_address = router_address
-        self.pub_optional_address = pub_optional_address
+        self.pub_address = pub_address
         self.ack_address = ack_address
         self.hwm = hwm
         self.linger = linger
@@ -131,11 +131,11 @@ class Proxy:
 
             # For optional Consumers: a PUB that drops (the default) when a
             # Consumer's queue is full, so sending to it never blocks.
-            self._pub_optional = None
-            if pub_optional_address is not None:
-                self._pub_optional = self._ctx.socket(zmq.PUB)
-                self._pub_optional.set_hwm(hwm)
-                self._pub_optional.bind(pub_optional_address)
+            self._pub = None
+            if pub_address is not None:
+                self._pub = self._ctx.socket(zmq.PUB)
+                self._pub.set_hwm(hwm)
+                self._pub.bind(pub_address)
 
             # Status reports are worth nothing late: with no Producer
             # listening, they are refused rather than queued for the next.
@@ -164,12 +164,12 @@ class Proxy:
         started again.
         """
         logger.info(
-            "Proxy started: pull=%s router=%s required=%s pub_optional=%s ack=%s "
+            "Proxy started: pull=%s router=%s required=%s pub=%s ack=%s "
             "hwm=%d linger=%.1fs",
             self.pull_address,
             self.router_address,
             list(self.required),
-            self.pub_optional_address,
+            self.pub_address,
             self.ack_address,
             self.hwm,
             self.linger,
@@ -263,8 +263,8 @@ class Proxy:
         """Take the next message, and send it to optional Consumers at once."""
         self._pending = self._pull.recv_multipart(copy=False, flags=flags)
         self._unsent = list(self.required)
-        if self._pub_optional is not None:
-            self._pub_optional.send_multipart(self._pending, copy=False)
+        if self._pub is not None:
+            self._pub.send_multipart(self._pending, copy=False)
 
     def _send_pending(self):
         """Send the pending message to the required Consumers it has not reached.
@@ -437,8 +437,8 @@ class Proxy:
         self._control.close(linger=0)
         if self._status is not None:
             self._status.close(linger=0)
-        if self._pub_optional is not None:
-            self._pub_optional.close(linger=remaining_ms())
+        if self._pub is not None:
+            self._pub.close(linger=remaining_ms())
         self._router.close(linger=remaining_ms())
         self._ctx.term()
         logger.info("Proxy stopped")
@@ -470,14 +470,14 @@ def main():
     )
     optional = parser.add_mutually_exclusive_group()
     optional.add_argument(
-        "--pub-optional",
+        "--pub",
         default="ipc:///tmp/bluesky-0mq-proxy2-out-optional",
         help="address to bind for optional Consumers, which may miss messages "
         "but never block (default: %(default)s)",
     )
     optional.add_argument(
-        "--no-pub-optional",
-        dest="pub_optional",
+        "--no-pub",
+        dest="pub",
         action="store_const",
         const=None,
         default=argparse.SUPPRESS,
@@ -510,7 +510,7 @@ def main():
     )
     required = [name for chunk in args.required for name in chunk.split(",") if name]
     proxy = Proxy(
-        args.pull, args.router, required, args.hwm, args.linger, args.pub_optional, args.ack
+        args.pull, args.router, required, args.hwm, args.linger, args.pub, args.ack
     )
     server = metrics.serve_from_arguments(proxy, args)
     for sig in (signal.SIGINT, signal.SIGTERM):

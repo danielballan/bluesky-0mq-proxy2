@@ -94,10 +94,10 @@ def test_header_carries_traceparent(start_proxy, ctx, addrs, make_producer):
     import zmq
 
     # No required Consumers: snoop on the optional socket.
-    start_proxy(pub_optional_address=addrs.pub_optional)
+    start_proxy(pub_address=addrs.pub)
     sub = ctx.socket(zmq.SUB)
     sub.subscribe(b"")
-    sub.connect(addrs.pub_optional)
+    sub.connect(addrs.pub)
     producer = make_producer(["a"], checkpoint_interval=0.1)
     # Not waiting for the Consumer named a: read the handshake checkpoints.
     deadline = time.monotonic() + 10

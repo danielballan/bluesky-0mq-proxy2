@@ -201,7 +201,7 @@ exceptions from subscriptions by default, so the run fails instead of hanging.
 
 Some Consumers should never hold up acquisition: a live viewer, a debugging
 printer, an experimental writer. The Proxy has a PUB socket for them
-(on by default; `--no-pub-optional` turns it off). When such a Consumer's
+(on by default; `--no-pub` turns it off). When such a Consumer's
 queue is full, the Proxy drops the message for it and moves on. The Producer
 takes their names in `optional_consumers`. It does not wait for them before
 the first document, `flush` does not wait for them or raise for what they

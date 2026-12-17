@@ -149,7 +149,7 @@ def test_missing_and_unknown_consumers(start_proxy, spawn_consumer, make_produce
     # ghost is required of the Producer but not configured at the Proxy;
     # intruder confirms (via the optional socket) without being configured
     # at the Producer.
-    start_proxy(required=("a",), pub_optional_address=addrs.pub_optional)
+    start_proxy(required=("a",), pub_address=addrs.pub)
     spawn_consumer("a")
     spawn_consumer("intruder", optional=True)
     producer = make_producer(

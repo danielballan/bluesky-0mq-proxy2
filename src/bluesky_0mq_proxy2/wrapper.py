@@ -27,9 +27,9 @@ class Wrapper:
 
     Binds a PULL socket for the Producer and connects a PUSH socket to the
     Proxy, so it drops into the chain without changing either end. The
-    `context` (e.g., username, access tags, token(s)) is merged into each
-    document envelope's `"context"`, over the Producer's own entries on a
-    conflict: what the Wrapper stamps, the Producer cannot override.
+    `context` (e.g., username, access tags) is merged into each document
+    envelope's `"context"`, over the Producer's own entries on a conflict:
+    what the Wrapper stamps, the Producer cannot override.
     CHECKPOINT messages pass through as they came, as does any message that
     cannot be parsed (logged and counted, never dropped). Backpressure flows
     through: when the Proxy's queue is full, the Wrapper stops reading, and
@@ -44,7 +44,7 @@ class Wrapper:
         Address of the Proxy's PULL socket.
     context : dict or callable, optional
         Entries to merge into each document's `"context"`, or a zero-argument
-        callable returning them, called per document (so a token can rotate).
+        callable returning them, called per document (so they can change).
         Every Consumer receives them, so they can carry signatures but must
         not carry secrets. By default, none: documents are still parsed and
         re-serialized, with no entries added.

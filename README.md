@@ -29,8 +29,10 @@ read something I could not be bothered to write._
 
 - No persistence. Everything is in RAM.
 - No replay for "late subscribers." This is what Tiled Websockets provides.
-  A Consumer that restarts, or connects after documents were sent, has
-  missed them for good. The Producer detects and reports this but cannot repair it.
+  A required Consumer that restarts has missed the documents queued for it
+  when it stopped; an optional Consumer has missed everything sent while it
+  was away or before it connected. The Producer detects and reports this but
+  cannot repair it.
 - No per-message delivery confirmation, but checkpoints periodically and on demand.
 - The queue is bounded in messages, not bytes. Bluesky documents can vary in size
   from a few hundred bytes to megabytes (arrays inline in events), so the RAM
@@ -54,8 +56,7 @@ something more heavyweight like NATS JetStream or Kafka.
 ### Components
 
 - Producer, subscribed to the RunEngine
-- Wrapper, which provides additional context (e.g., username, access tags,
-  tokens(s))
+- Wrapper, which provides additional context (e.g., username, access tags)
 - Proxy, which holds the queue
 - Required and Optional Consumers, which receive documents from the Proxy
 
@@ -93,8 +94,8 @@ The Producer sends:
 
 The Wrapper sends:
 - Bluesky documents, forwarded from the Producer, with any context as needed
-  (e.g., username, access tags, token(s)) merged into the envelope, over the
-  Producer's own entries on a conflict
+  (e.g., username, access tags) merged into the envelope, over the Producer's
+  own entries on a conflict
 - CHECKPOINT messages, forwarded from the Producer as is
 
 The Consumer sends:
@@ -115,7 +116,8 @@ CHECKPOINT message carries:
 - an instance id, unique per Consumer process, so that the Producer can
   tell a restarted Consumer from one that kept running (each running
   Consumer therefore needs its own name; the Producer warns when
-  confirmations under one name alternate between two instances)
+  confirmations under one name alternate between two instances, which only
+  optional Consumers do: a required one is displaced by a newcomer)
 - `before`: the `seq` of the first message this Consumer process received
   from this Producer, that is, how many documents the Producer had sent
   before this Consumer process heard from it

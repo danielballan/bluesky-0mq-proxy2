@@ -37,6 +37,8 @@ read something I could not be bothered to write._
 - The queue is bounded in messages, not bytes. Bluesky documents can vary in size
   from a few hundred bytes to megabytes (arrays inline in events), so the RAM
   held before backpressure engages is not bounded.
+- One host. Every socket is a UNIX socket. TCP, which would need encryption,
+  authentication and heartbeats, is not supported.
 
 Overcoming these limitations could be done in 0MQ, but only with substantial
 added complexity and custom code. If it comes to that, we should consider
@@ -330,9 +332,9 @@ For minimum latency, IPC transport should be used between the Producer, the
 Wrapper, and the Proxy. That is, they should run in the same host (or k8s
 Pod).
 
-It may be best to use IPC between the Proxy and its Consumers as well, for
-simplicity. But because latency is less of a concern there, TCP (with CURVE for
-encryption and authentication) is an option.
+IPC is used between the Proxy and its Consumers as well, with access
+controlled by the permissions on the UNIX sockets. TCP is not supported (see
+"Limitations").
 
 ## Distribution
 

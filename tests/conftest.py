@@ -13,6 +13,7 @@ import zmq
 from bluesky_0mq_proxy2.consumer import Consumer
 from bluesky_0mq_proxy2.producer import Producer
 from bluesky_0mq_proxy2.proxy import Proxy
+from bluesky_0mq_proxy2.wrapper import Wrapper
 
 
 def run(producer, n_events):
@@ -33,6 +34,7 @@ def addrs():
     """
     directory = tempfile.mkdtemp(prefix="0mq-")
     yield SimpleNamespace(
+        wrap=f"ipc://{directory}/wrap",
         pull=f"ipc://{directory}/pull",
         router=f"ipc://{directory}/router",
         pub_optional=f"ipc://{directory}/pub-optional",
@@ -67,6 +69,26 @@ def start_proxy(addrs):
     for proxy, thread in started:
         if thread.is_alive():
             proxy.stop()
+            thread.join(10)
+
+
+@pytest.fixture
+def start_wrapper(addrs):
+    """Start a Wrapper (Proxy-bound by default) in a thread. Returns (wrapper, thread)."""
+    started = []
+
+    def start(**kwargs):
+        kwargs.setdefault("linger", 1.0)
+        wrapper = Wrapper(addrs.wrap, addrs.pull, **kwargs)
+        thread = threading.Thread(target=wrapper.start)
+        thread.start()
+        started.append((wrapper, thread))
+        return wrapper, thread
+
+    yield start
+    for wrapper, thread in started:
+        if thread.is_alive():
+            wrapper.stop()
             thread.join(10)
 
 
@@ -117,8 +139,8 @@ def spawn_consumer(spawn, addrs, tmp_path):
 def make_producer(addrs):
     producers = []
 
-    def make_producer(consumers, **kwargs):
-        producer = Producer(addrs.pull, addrs.ack, consumers, **kwargs)
+    def make_producer(consumers, push_address=None, **kwargs):
+        producer = Producer(push_address or addrs.pull, addrs.ack, consumers, **kwargs)
         producers.append(producer)
         return producer
 

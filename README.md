@@ -64,7 +64,7 @@ and non-blocking (lossy) subscribers.
 ### Diagram
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph host["RunEngine host (or k8s Pod)"]
         RE[RunEngine] -- "(name, doc)" --> Producer
         Producer -- "PUSH → PULL<br/>documents, CHECKPOINT" --> Wrapper
@@ -89,8 +89,9 @@ The Producer sends:
   incrementing counter
 
 The Wrapper sends:
-- Bluesky documents, forwarded from the Producer, wrapped in an envelope with
-  any context as needed (e.g., username, access tags, token(s))
+- Bluesky documents, forwarded from the Producer, with any context as needed
+  (e.g., username, access tags, token(s)) merged into the envelope, over the
+  Producer's own entries on a conflict
 - CHECKPOINT messages, forwarded from the Producer as is
 
 The Consumer sends:
@@ -330,6 +331,11 @@ uv run python examples/demo.py
 The Consumer prints the documents. The demo waits until the Consumer has
 received them all, then prints the Producer's Prometheus metrics. Stop the
 Proxy and the Consumer with Ctrl+C.
+
+To put a Wrapper in the chain, start
+`uv run bluesky-0mq-proxy2-wrapper --context '{"team": "demo"}'` and point the
+demo at it: `uv run python examples/demo.py ipc:///tmp/bluesky-0mq-proxy2-wrap`.
+The Consumer then prints each document with the merged context.
 
 To see the startup handshake, run the demo with the Proxy but no Consumer: it blocks
 before the first document, warning periodically, and proceeds once the Consumer is

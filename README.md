@@ -72,19 +72,22 @@ and non-blocking (lossy) consumers.
 ```mermaid
 flowchart TB
     subgraph host["RunEngine host (or k8s Pod)"]
+        direction TB
         RE[RunEngine] -- "(name, doc)" --> Producer
         Producer -- "PUSH → PULL<br/>documents, CHECKPOINT" --> Wrapper
         Wrapper -- "PUSH → PULL" --> Proxy
         Proxy -- "ROUTER → DEALER<br/>by name" --> C1[Required Consumer A]
         Proxy -- "PUB → SUB<br/>(drops when behind)" --> C2[Optional Consumer B]
-        C1 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Producer
-        C2 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Producer
-        Proxy -. "PUSH → PULL<br/>STATUS" .-> Producer
+        C1 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Back
+        C2 -. "PUSH → PULL<br/>CHECKPOINT + name" .-> Back
+        Proxy -. "PUSH → PULL<br/>STATUS" .-> Back
+        Back["Producer (again)"]
     end
 ```
 
 Everything runs on one host. Solid arrows carry documents and CHECKPOINT
-messages; dotted arrows carry delivery confirmations and the Proxy's status.
+messages; dotted arrows carry delivery confirmations and the Proxy's status
+back to the Producer, drawn a second time so that the flow reads downward.
 The Proxy binds its PULL, ROUTER, and PUB sockets; the Wrapper and the
 Producer bind their PULL sockets; all other sockets connect.
 

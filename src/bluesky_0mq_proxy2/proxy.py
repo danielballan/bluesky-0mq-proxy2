@@ -23,7 +23,7 @@ STOP_CHECK_INTERVAL = 1000
 class Proxy:
     """Forward messages from a Producer to any number of Consumers.
 
-    Binds a PULL socket for the Producer and a ROUTER socket for the required
+    Binds a PULL socket for the Wrapper and a ROUTER socket for the required
     Consumers, which connect with their name as the routing identity. Every
     message is sent to every required name. While one's queue is full, or it
     is not connected, the Proxy stops forwarding, and the Producer eventually
@@ -33,7 +33,7 @@ class Proxy:
     Parameters
     ----------
     pull_address : str
-        Address to bind the PULL socket to, for the Producer, such as
+        Address to bind the PULL socket to, for the Wrapper, such as
         `"ipc:///tmp/bluesky-0mq-proxy2-in"`.
     router_address : str
         Address to bind the ROUTER socket to, for required Consumers.
@@ -390,7 +390,7 @@ def main():
     parser.add_argument(
         "--pull",
         default="ipc:///tmp/bluesky-0mq-proxy2-in",
-        help="address to bind for the Producer (default: %(default)s)",
+        help="address to bind for the Wrapper (default: %(default)s)",
     )
     parser.add_argument(
         "--router",

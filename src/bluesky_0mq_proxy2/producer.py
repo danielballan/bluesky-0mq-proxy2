@@ -82,7 +82,7 @@ class Producer:
     Parameters
     ----------
     push_address : str
-        Address of the Proxy's PULL socket.
+        Address of the Wrapper's PULL socket.
     ack_address : str
         Address to bind for checkpoint confirmations from Consumers.
     consumers : iterable of str
@@ -651,7 +651,8 @@ class Producer:
                 )
             if elapsed >= next_warning:
                 logger.warning(
-                    "Blocked sending to the Proxy for %.0fs. Is the Proxy running? "
+                    "Blocked sending to the Proxy for %.0fs. Are the Wrapper and "
+                    "the Proxy running? "
                     "Are all Consumers keeping up? lags=%s",
                     elapsed,
                     lags,

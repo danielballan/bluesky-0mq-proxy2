@@ -127,7 +127,7 @@ CHECKPOINT message carries:
 ### Sockets
 
 - Proxy:
-  - Binds a PULL socket to receive messages from the Producer
+  - Binds a PULL socket to receive messages from the Wrapper
   - Binds a ROUTER socket for required Consumers, whose names (0...N) are
     given at Proxy startup. Each message is sent to each name; the send
     blocks while that Consumer's queue is full or it is not connected.
@@ -135,7 +135,7 @@ CHECKPOINT message carries:
     Consumers
 
 - Producer:
-  - Connects a PUSH socket to send messages to the Proxy
+  - Connects a PUSH socket to send messages to the Wrapper
   - Binds a PULL socket to receive delivery confirmations from Consumers
 
 - Wrapper:
@@ -321,10 +321,11 @@ repository and become a recommended successor to the old `bluesky-0mq-proxy`.
 
 ## Demo
 
-Start the Proxy and a Consumer, each in its own terminal:
+Start the Proxy, the Wrapper and a Consumer, each in its own terminal:
 
 ```sh
 uv run bluesky-0mq-proxy2 --required stdout
+uv run bluesky-0mq-proxy2-wrapper --context '{"username": "demo"}'
 uv run bluesky-0mq-proxy2-consumer
 ```
 
@@ -336,23 +337,19 @@ uv run python examples/demo.py
 
 The Consumer prints the documents. The demo waits until the Consumer has
 received them all, then prints the Producer's Prometheus metrics. Stop the
-Proxy and the Consumer with Ctrl+C.
+Proxy, the Wrapper and the Consumer with Ctrl+C.
 
-To put a Wrapper in the chain, start
-`uv run bluesky-0mq-proxy2-wrapper --context '{"team": "demo"}'` and point the
-demo at it: `uv run python examples/demo.py ipc:///tmp/bluesky-0mq-proxy2-wrap`.
-The demo Consumer prints only each document's name and content, not its
-context; started with `--metrics-port`, the Wrapper counts the eight
-documents in `wrapper_documents_wrapped_total`.
+To see the startup handshake, run the demo with the Proxy and the Wrapper but
+no Consumer: it blocks before the first document, warning periodically, and
+proceeds once the Consumer is started. Loss detection needs a Consumer or the
+Proxy to die while a Producer keeps running.
 
-To see the startup handshake, run the demo with the Proxy but no Consumer: it blocks
-before the first document, warning periodically, and proceeds once the Consumer is
-started. Loss detection needs a Consumer or the Proxy to die while a Producer
-keeps running.
-
-To see the metrics, start the Proxy and the Consumer with `--metrics-port 9301`
-and `--metrics-port 9302`, then `curl localhost:9301/metrics` (and 9302) while
-or after the demo runs. The demo prints the Producer's own metrics.
+To see the metrics, start the Proxy, the Wrapper and the Consumer with
+`--metrics-port 9301`, `9302` and `9303`, then `curl localhost:9301/metrics`
+(and 9302, 9303) while or after the demo runs. The demo prints the Producer's
+own metrics. The Consumer prints each document's name and content, not its
+context; the Wrapper's `wrapper_documents_wrapped_total` counts the eight
+documents it added the context to.
 
 To see the trace, export `OTEL_EXPORTER_OTLP_ENDPOINT` (for instance
 `http://localhost:4318` for a local Jaeger) in the terminals of the Consumer

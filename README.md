@@ -7,12 +7,15 @@ read something I could not be bothered to write._
 
 - Reduce jitter in the RunEngine due to blocking I/O.
 - Keep a document queue outside of the RunEngine process.
-- Support multiple subscribers.
-- Apply backpressure to the RunEngine (block) when the queue is full.
-- Enable the RunEngine process to wait for certain subscribers to catch up
+- Wrap documents with additional context (e.g., access tags, username) outside
+  of the RunEngine process.
+- Support multiple required and optional consumers.
+- Apply backpressure to the RunEngine (block) when the queue to any required
+  consumer is full due to lag or disconnection.
+- Enable the RunEngine process to wait for certain consumers to catch up
   (flush).  This is required to enable adaptive logic that needs access to
   external (e.g., Area Detector image) data via Tiled.
-- Enable observability of each subscriber's approximate time lag. The enables
+- Enable observability of each consumer's approximate time lag. This enables
   the process feeding the RunEngine (e.g., blueapi, RE manager) to proactively
   wait.  It also can be monitored to detect problems.
 
@@ -59,7 +62,7 @@ something more heavyweight like NATS JetStream or Kafka.
 The Proxy is _not_ the built-in C implementation provided by 0MQ. Instead, it
 is implemented in Python. This gives us increased visibility into the flow of
 documents and increased flexibility for supporting a combination of blocking
-and non-blocking (lossy) subscribers.
+and non-blocking (lossy) consumers.
 
 ### Diagram
 

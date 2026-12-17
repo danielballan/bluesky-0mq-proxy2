@@ -1,25 +1,43 @@
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
-import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import zmq
 
+from bluesky_0mq_proxy2.consumer import Consumer
 from bluesky_0mq_proxy2.producer import Producer
 from bluesky_0mq_proxy2.proxy import Proxy
 
 
+def run(producer, n_events):
+    """Send a run of `n_events` events, with a small array in each."""
+    producer("start", {"uid": "s1"})
+    for i in range(n_events):
+        producer("event", {"seq_num": i + 1, "data": {"x": np.float64(i), "img": np.zeros((2, 2))}})
+    producer("stop", {"run_start": "s1"})
+
+
 @pytest.fixture
-def addrs(tmp_path):
-    """IPC addresses: Proxy in (pull), Proxy out (pub), and confirmations (ack)."""
-    return SimpleNamespace(
-        pull=f"ipc://{tmp_path}/pull",
-        pub=f"ipc://{tmp_path}/pub",
-        ack=f"ipc://{tmp_path}/ack",
+def addrs():
+    """IPC addresses: Proxy in (pull), Proxy out (pub), and confirmations (ack).
+
+    Not under pytest's tmp_path: Unix socket paths are limited to about 100
+    bytes (macOS), which its nested directories exceed.
+    """
+    directory = tempfile.mkdtemp(prefix="0mq-")
+    yield SimpleNamespace(
+        pull=f"ipc://{directory}/pull",
+        pub=f"ipc://{directory}/pub",
+        pub_optional=f"ipc://{directory}/pub-optional",
+        ack=f"ipc://{directory}/ack",
     )
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 @pytest.fixture
@@ -53,7 +71,7 @@ def start_proxy(addrs):
 
 @pytest.fixture
 def spawn():
-    """Run ``python -m bluesky_0mq_proxy2.<module>``; clean up afterwards."""
+    """Run `python -m bluesky_0mq_proxy2.<module>`; clean up afterwards."""
     procs = []
 
     def spawn(module, *args, stdout=subprocess.DEVNULL):
@@ -77,12 +95,18 @@ def spawn():
 
 @pytest.fixture
 def spawn_consumer(spawn, addrs, tmp_path):
-    """Run a demo Consumer printing to a file. Returns (process, output path)."""
+    """Run a demo Consumer printing to a file. Returns (process, output path).
 
-    def spawn_consumer(name):
+    Output is appended, so a restarted Consumer continues the same file.
+    """
+
+    def spawn_consumer(name, optional=False):
         path = tmp_path / f"{name}.out"
-        args = ["--sub", addrs.pub, "--ack", addrs.ack, "--name", name]
-        with open(path, "w") as stdout:
+        sub = addrs.pub_optional if optional else addrs.pub
+        args = ["--sub", sub, "--ack", addrs.ack, "--name", name]
+        if optional:
+            args.append("--optional")
+        with open(path, "a") as stdout:
             return spawn("consumer", *args, stdout=stdout), path
 
     return spawn_consumer
@@ -102,13 +126,68 @@ def make_producer(addrs):
         producer.close(linger=0)
 
 
-def wait_for_consumers(producer, consumers=None, timeout=10):
-    """Flush repeatedly until Consumers are subscribed and confirming."""
-    deadline = time.monotonic() + timeout
-    while True:
+@pytest.fixture
+def run_consumer(addrs):
+    """Run a Consumer in a thread; `callback` is called with each envelope."""
+    consumers = []
+
+    def run_consumer(name, callback, hwm=1000):
+        consumer = Consumer(addrs.pub, addrs.ack, name, hwm=hwm)
+        thread = threading.Thread(target=consumer.run, args=(callback,), daemon=True)
+        thread.start()
+        consumers.append((consumer, thread))
+        return consumer
+
+    yield run_consumer
+    for consumer, thread in consumers:
+        consumer.stop()
+        thread.join(10)
+        assert not thread.is_alive()
+
+
+@pytest.fixture
+def pipeline(start_proxy, spawn_consumer, make_producer, addrs):
+    """Start a Proxy, Consumers, and a Producer that has heard from them all.
+
+    Returns a namespace with `producer` and `consumers`, a dict of
+    name -> (process, output path), optional ones included.
+    """
+
+    def pipeline(names, optional_consumers=(), proxy_kwargs=None, **producer_kwargs):
+        proxy_kwargs = dict(proxy_kwargs or {})
+        if optional_consumers:
+            proxy_kwargs["pub_optional_address"] = addrs.pub_optional
+        start_proxy(**proxy_kwargs)
+        consumers = {name: spawn_consumer(name) for name in names}
+        consumers |= {name: spawn_consumer(name, optional=True) for name in optional_consumers}
+        producer = make_producer(list(names), optional_consumers=optional_consumers, **producer_kwargs)
+        producer.wait_for_consumers(timeout=10)
+        if optional_consumers:
+            producer.flush(timeout=10, consumers=optional_consumers)  # Subscribed too.
+        return SimpleNamespace(producer=producer, consumers=consumers)
+
+    return pipeline
+
+
+def caught_up(producer, limit=0.5):
+    """Whether every Consumer has confirmed all but the newest checkpoint.
+
+    Idle checkpoints go out every `checkpoint_interval`, so right after a
+    flush a Consumer's lag is small, not exactly zero.
+    """
+    return all(lag < limit for lag in producer.lags().values())
+
+
+class Runner(threading.Thread):
+    """Run `target` in a thread, keeping the exception it raises, if any."""
+
+    def __init__(self, target, *args):
+        super().__init__(target=self._run, args=(target, *args), daemon=True)
+        self.exception = None
+        self.start()
+
+    def _run(self, target, *args):
         try:
-            producer.flush(timeout=0.2, consumers=consumers)
-            return
-        except TimeoutError:
-            if time.monotonic() > deadline:
-                raise
+            target(*args)
+        except BaseException as exc:
+            self.exception = exc

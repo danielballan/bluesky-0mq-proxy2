@@ -5,22 +5,79 @@ See `bluesky_0mq_proxy2.consumer` for the message format.
 
 import json
 import logging
+import math
 import threading
 import time
 import uuid
 
 import zmq
+from opentelemetry import propagate, trace
 
+from .metrics import Metric
 from .serialization import safe_json_dump
 
 logger = logging.getLogger("bluesky_0mq_proxy2")
+tracer = trace.get_tracer("bluesky_0mq_proxy2")
+
+# Bound on the checkpoints remembered while a Consumer is not confirming. Only
+# those still queued for a slow Consumer are needed, far fewer than this.
+MAX_CHECKPOINTS_KEPT = 10_000
+# Seconds between checkpoints sent while waiting for Consumers to connect or
+# catch up.
+WAIT_INTERVAL = 0.2
+# Seconds each attempt to send may block, so that a blocked send notices
+# close() promptly.
+MAX_SEND_WAIT = 1.0
+
+
+class BlockedError(TimeoutError):
+    """The Producer was blocked for longer than its `block_timeout`."""
+
+
+class DataLossError(RuntimeError):
+    """A Consumer missed documents, which are not replayed.
+
+    Attributes
+    ----------
+    losses : dict
+        Consumer name -> documents it may have missed since `Producer.flush`
+        last reported on it.
+    """
+
+    def __init__(self, losses):
+        self.losses = losses
+        details = ", ".join(f"{name!r} up to {n}" for name, n in sorted(losses.items()))
+        super().__init__(
+            f"Consumers may have missed documents since the previous flush: {details}"
+        )
 
 
 class Producer:
     """Send documents to the Proxy, and track which Consumers have received them.
 
     Subscribe an instance to the RunEngine. Sending blocks when the Proxy's
-    queues are full, which applies backpressure to the RunEngine.
+    queues are full, which applies backpressure to the RunEngine. While it is
+    blocked, the RunEngine cannot pause or stop; `block_timeout` bounds this.
+
+    Every Consumer in `consumers` is required. Documents are not sent until
+    each one has confirmed a checkpoint (see `wait_for_consumers`), and a
+    Consumer that restarts, or otherwise misses documents, is reported by
+    `flush` and `losses`, since the documents are not replayed.
+
+    Consumers in `optional_consumers` never hold up the RunEngine: they
+    subscribe to the Proxy's second PUB socket, which drops what a full queue
+    cannot take; the first document does not wait for them; and `flush` does
+    not wait for them or raise for what they missed, unless asked to by name.
+    Their lags and losses are still tracked, logged (at INFO) and served as
+    metrics.
+
+    Tracing (OpenTelemetry): each document carries the context of the span
+    active when it was sent, so the Consumer's work on it joins that trace.
+    `flush`, waiting for Consumers to connect or (`max_lag`) catch up, and
+    any time a send is blocked by backpressure are spans, named
+    `bluesky_0mq_proxy2.flush`, `bluesky_0mq_proxy2.wait_for_consumers`,
+    `bluesky_0mq_proxy2.catch_up` and `bluesky_0mq_proxy2.blocked`. Nothing
+    is exported unless the application configures a tracer provider.
 
     Parameters
     ----------
@@ -29,20 +86,34 @@ class Producer:
     ack_address : str
         Address to bind for checkpoint confirmations from Consumers.
     consumers : iterable of str
-        Names of the Consumers, all of which are required. A Consumer that
-        has not confirmed the latest checkpoint is lagging, even if it has
-        never connected. (Optional consumers should use Tiled's WebSockets.)
+        Names of the required Consumers. A Consumer that has not confirmed
+        the latest checkpoint is lagging, even if it has never connected.
+    optional_consumers : iterable of str, optional
+        Names of the optional Consumers (see above). By default, none.
     context : dict, optional
-        Added to every document envelope, for example a username or access
-        tags. Must not use the keys ``"name"`` or ``"doc"``.
+        Sent in every document envelope, under `"context"`, for example a
+        username or access tags. Every Consumer sees it, so it is no place
+        for a secret.
     checkpoint_interval : float, optional
-        Minimum seconds between periodic checkpoints. Checkpoints are sent
-        only along with documents, and always after a ``stop`` document.
+        Seconds between periodic checkpoints, sent along with documents and
+        also while idle, so that `lags` stays current between runs. A
+        checkpoint is always sent after a `stop` document.
     hwm : int, optional
         High-water mark of the PUSH socket, in messages.
     warn_after : float, optional
-        Log a warning every ``warn_after`` seconds while sending or `flush`
+        Log a warning every `warn_after` seconds while sending or `flush`
         is blocked. Both still block until they succeed (or time out).
+    block_timeout : float, optional
+        Seconds a send may block, on backpressure or waiting for Consumers,
+        before raising `BlockedError`. By default, block indefinitely. With
+        the RunEngine's default of not ignoring callback exceptions, raising
+        fails the run instead of hanging it.
+    max_lag : float, optional
+        Seconds a required Consumer may lag (see `lags`) before sending
+        blocks until it catches up, as under backpressure and subject to
+        `block_timeout`. Without it, a Consumer that dies does not hold up
+        the RunEngine, which runs on without it; the loss is reported only
+        by the `flush` after it restarts. By default, no limit.
 
     Examples
     --------
@@ -52,8 +123,10 @@ class Producer:
     >>> RE.subscribe(producer)
     >>> RE(plan())
     >>> producer.flush(timeout=10)  # wait until Consumers have everything
-    >>> producer.lags()
+    >>> producer.lags()  # small: an idle checkpoint may be in flight
     {'tiled-writer': 0.0}
+    >>> producer.losses()
+    {'tiled-writer': 0}
     """
 
     def __init__(
@@ -61,38 +134,74 @@ class Producer:
         push_address,
         ack_address,
         consumers,
+        optional_consumers=(),
         context=None,
         checkpoint_interval=1.0,
         hwm=1000,
         warn_after=5.0,
+        block_timeout=None,
+        max_lag=None,
     ):
-        if isinstance(consumers, str):
+        if isinstance(consumers, str) or isinstance(optional_consumers, str):
             raise TypeError("consumers must be an iterable of names, not a str")
-        self.consumers = frozenset(consumers)
+        self.required = frozenset(consumers)
+        self.optional = frozenset(optional_consumers)
+        if both := self.required & self.optional:
+            raise ValueError(f"Consumers both required and optional: {sorted(both)}")
+        self.consumers = self.required | self.optional
         if not self.consumers:
             raise ValueError("at least one Consumer is required")
         self.context = dict(context or {})
-        if {"name", "doc"} & self.context.keys():
-            raise ValueError('context must not use the keys "name" or "doc"')
+        for option, value in [("block_timeout", block_timeout), ("max_lag", max_lag)]:
+            if value is not None and value <= 0:
+                raise ValueError(f"{option} must be positive or None")
         self.checkpoint_interval = checkpoint_interval
         self.warn_after = warn_after
+        self.block_timeout = block_timeout
+        self.max_lag = max_lag
         self.uuid = str(uuid.uuid4())
-        self._counter = 0
-        self._documents_sent = 0
-        self._sent = {}  # checkpoint counter -> monotonic time sent
-        # Consumer name -> last confirmed counter (0: none yet)
-        self._confirmed = dict.fromkeys(self.consumers, 0)
-        self._warned_unknown = set()
-        self._last_checkpoint = time.monotonic()
-        self._push_lock = threading.Lock()
+
+        # The counters and per-Consumer state below are guarded by _condition,
+        # which is notified on every confirmation.
         self._condition = threading.Condition()
+        self._counter = 0  # Checkpoints sent
+        self._seq = 0  # Documents sent
+        self._documents_by_name = {}  # Document name -> number sent
+        self._bytes_sent = 0
+        self._blocked_total = 0  # Sends blocked by backpressure, and for how long
+        self._blocked_seconds = 0.0
+        self._flush_total = 0
+        self._flush_seconds = 0.0
+        self._handshake_seconds = 0.0  # Time the first document waited for Consumers
+        self._sent = {}  # Checkpoint counter -> (monotonic time sent, seq)
+        # Consumer name -> last confirmed counter (0: none yet), and seq then
+        self._confirmed = dict.fromkeys(self.consumers, 0)
+        self._confirmed_seq = dict.fromkeys(self.consumers, 0)
+        # Consumer name -> monotonic time the first checkpoint it has not
+        # confirmed was sent (None: up to date)
+        self._behind_since = dict.fromkeys(self.consumers)
+        # Consumer name -> instance id of the process confirming (None: none yet)
+        self._instance = dict.fromkeys(self.consumers)
+        # Instance id, of every Consumer process seen -> `lost` it last reported
+        self._instance_lost = {}
+        # Consumer name -> documents it may have missed: in total, and since
+        # flush() last reported on it
+        self._lost = dict.fromkeys(self.consumers, 0)
+        self._lost_unreported = dict.fromkeys(self.consumers, 0)
+        self._connected = False  # Every Consumer has confirmed a checkpoint
+        self._warned_unknown = set()
+        self._warned_duplicate = set()
+        self._warned_role = set()
+        self._last_checkpoint = time.monotonic()
+        # Serializes use of the PUSH socket, which also keeps seq in step with
+        # the order messages are sent in.
+        self._push_lock = threading.Lock()
         self._stopping = threading.Event()
 
         self._ctx = zmq.Context()
         try:
             self._push = self._ctx.socket(zmq.PUSH)
             self._push.set_hwm(hwm)
-            self._push.sndtimeo = int(warn_after * 1000)
             self._push.connect(push_address)
             self._ack = self._ctx.socket(zmq.PULL)
             self._ack.bind(ack_address)
@@ -105,31 +214,72 @@ class Producer:
         self._thread.start()
 
     def __call__(self, name, doc):
-        """Send a document. Blocks while the Proxy's queues are full."""
-        envelope = {"name": name, "doc": doc, **self.context}
+        """Send a document.
+
+        Blocks while the Proxy's queues are full, before the first document
+        until every required Consumer has confirmed a checkpoint, and while
+        one lags by more than `max_lag`.
+
+        Raises
+        ------
+        BlockedError
+            If blocked for longer than `block_timeout`.
+        RuntimeError
+            If `close` is called while blocked.
+        """
+        envelope = {"name": name, "doc": doc, "context": self.context}
+        payload = safe_json_dump(envelope)
         with self._push_lock:
-            self._send_locked([b"document", safe_json_dump(envelope)])
-            self._documents_sent += 1
-        # Checkpoint at the end of each run too, so lags() covers its last
-        # documents even if they came faster than checkpoint_interval.
-        due = time.monotonic() - self._last_checkpoint >= self.checkpoint_interval
-        if due or name == "stop":
-            self.checkpoint()
+            self._wait_for_consumers_locked(self.block_timeout)
+            if self.max_lag is not None:
+                self._wait_locked(
+                    "catch_up", "to catch up", self._too_far_behind_locked, self.block_timeout
+                )
+            with self._condition:
+                self._seq += 1
+                seq = self._seq
+            try:
+                self._send_locked([b"document", self._header(seq), payload])
+            except BaseException:
+                # Not sent, so not counted: seq is the number of documents sent.
+                with self._condition:
+                    self._seq -= 1
+                raise
+            with self._condition:
+                self._documents_by_name[name] = self._documents_by_name.get(name, 0) + 1
+                self._bytes_sent += len(payload)
+            # Checkpoint at the end of each run too, so lags() covers its last
+            # documents even if they came faster than checkpoint_interval.
+            due = time.monotonic() - self._last_checkpoint >= self.checkpoint_interval
+            if due or name == "stop":
+                self._checkpoint_locked()
+
+    def wait_for_consumers(self, timeout=None):
+        """Block until every required Consumer has confirmed a checkpoint.
+
+        The first document waits for this anyway, since a Consumer that has
+        not subscribed yet would miss it. Calling it beforehand fails early
+        (or not at all) rather than blocking the RunEngine. Optional
+        Consumers are not waited for; `flush` with their names does that.
+
+        Parameters
+        ----------
+        timeout : float, optional
+            Seconds to wait. By default, wait forever, logging a warning
+            every `warn_after` seconds.
+
+        Raises
+        ------
+        BlockedError
+            If the Consumers did not all confirm within `timeout`.
+        """
+        with self._push_lock:
+            self._wait_for_consumers_locked(timeout)
 
     def checkpoint(self):
-        """Send a checkpoint and return its counter."""
+        """Send a checkpoint and return its counter. Blocks like `__call__`."""
         with self._push_lock:
-            self._counter += 1
-            counter = self._counter
-            payload = json.dumps({"uuid": self.uuid, "counter": counter}).encode()
-            with self._condition:
-                self._sent[counter] = time.monotonic()
-                # Bound memory if a Consumer never confirms again.
-                if len(self._sent) > 10_000:
-                    del self._sent[next(iter(self._sent))]
-            self._last_checkpoint = time.monotonic()
-            self._send_locked([b"checkpoint", payload])
-        return counter
+            return self._checkpoint_locked()
 
     def flush(self, timeout=None, consumers=None):
         """Block until Consumers have received everything sent so far.
@@ -138,27 +288,47 @@ class Producer:
         ----------
         timeout : float, optional
             Seconds to wait for confirmations. By default, wait forever,
-            logging a warning every ``warn_after`` seconds. Sending the
+            logging a warning every `warn_after` seconds. Sending the
             checkpoint can itself block (backpressure) and is not covered.
         consumers : iterable of str, optional
             Names of the Consumers to wait for, a subset of those given to the
-            Producer. By default, all of them.
+            Producer. By default, the required ones.
 
         Raises
         ------
         TimeoutError
-            If the Consumers did not all confirm within ``timeout``.
+            If the Consumers did not all confirm within `timeout`.
+        RuntimeError
+            If `close` is called while waiting.
+        DataLossError
+            If any of the Consumers waited for may have missed documents
+            since this method last reported on it. They have received
+            everything sent since, and the next call succeeds; the missed
+            documents are gone. Optional Consumers are waited for, and
+            raised for, only when named in `consumers`.
         ValueError
-            If ``consumers`` names a Consumer not given to the Producer.
+            If `consumers` names a Consumer not given to the Producer.
         """
-        names = self.consumers if consumers is None else frozenset(consumers)
+        names = self.required if consumers is None else frozenset(consumers)
         if unknown := names - self.consumers:
             raise ValueError(f"Unknown Consumers: {sorted(unknown)}")
-        counter = self.checkpoint()
+        attributes = {"bluesky_0mq_proxy2.consumers": sorted(names)}
         start = time.monotonic()
+        try:
+            with tracer.start_as_current_span("bluesky_0mq_proxy2.flush", attributes=attributes):
+                self._flush(names, timeout, start)
+        finally:
+            with self._condition:
+                self._flush_total += 1
+                self._flush_seconds += time.monotonic() - start
+
+    def _flush(self, names, timeout, start):
+        counter = self.checkpoint()
         next_warning = self.warn_after
         with self._condition:
             while behind := sorted(n for n in names if self._confirmed[n] < counter):
+                if self._stopping.is_set():
+                    raise RuntimeError("Producer closed while flushing")
                 elapsed = time.monotonic() - start
                 if timeout is not None and elapsed >= timeout:
                     raise TimeoutError(f"Consumers did not confirm in time: {behind}")
@@ -169,11 +339,21 @@ class Producer:
                     next_warning += self.warn_after
                 wake = next_warning if timeout is None else min(next_warning, timeout)
                 self._condition.wait(wake - elapsed)
+            losses = {n: self._lost_unreported[n] for n in names if self._lost_unreported[n]}
+            for name in losses:
+                self._lost_unreported[name] = 0
+        if losses:
+            raise DataLossError(losses)
 
     @property
     def documents_sent(self):
         """Number of documents sent to the Proxy."""
-        return self._documents_sent
+        return self._seq
+
+    @property
+    def bytes_sent(self):
+        """Bytes of serialized documents sent to the Proxy."""
+        return self._bytes_sent
 
     @property
     def checkpoints_sent(self):
@@ -190,66 +370,389 @@ class Producer:
             confirmed was sent, or 0.0 if it has confirmed the latest one.
             Documents sent since the latest checkpoint are not counted.
         """
-        now = time.monotonic()
         with self._condition:
-            result = {}
-            for name, confirmed in self._confirmed.items():
-                if confirmed >= self._counter:
-                    result[name] = 0.0
-                else:
-                    # Fall back to the oldest kept if that one was pruned.
-                    sent = self._sent.get(confirmed + 1, next(iter(self._sent.values())))
-                    result[name] = now - sent
-            return result
+            return self._lags_locked()
+
+    def _lags_locked(self):
+        now = time.monotonic()
+        return {
+            name: 0.0 if since is None else now - since
+            for name, since in self._behind_since.items()
+        }
+
+    def losses(self):
+        """Return how many documents each Consumer may have missed, in total.
+
+        Returns
+        -------
+        dict
+            Consumer name -> documents sent while it was not receiving (an
+            upper bound, since a Consumer that restarts may have received
+            some documents after the checkpoint it last confirmed) plus
+            documents it reported missing or failing to process, in all
+            since the Producer started.
+        """
+        with self._condition:
+            return dict(self._lost)
+
+    def metrics(self):
+        """Return this Producer's metrics, a list of `bluesky_0mq_proxy2.metrics.Metric`."""
+
+        def per_consumer(values):
+            return [("", {"consumer": name}, value) for name, value in sorted(values.items())]
+
+        def single(value):
+            return [("", {}, value)]
+
+        with self._condition:
+            return [
+                Metric(
+                    "consumer_lag_seconds",
+                    "gauge",
+                    "Seconds since the first checkpoint the Consumer has not "
+                    "confirmed was sent; 0 if up to date.",
+                    per_consumer(self._lags_locked()),
+                ),
+                Metric(
+                    "consumer_documents_lost_total",
+                    "counter",
+                    "Documents the Consumer may have missed, which are not replayed.",
+                    per_consumer(self._lost),
+                ),
+                Metric(
+                    "consumer_confirmed_checkpoint",
+                    "gauge",
+                    "Counter of the last checkpoint the Consumer confirmed.",
+                    per_consumer(self._confirmed),
+                ),
+                Metric(
+                    "documents_sent_total",
+                    "counter",
+                    "Documents sent to the Proxy, by document name.",
+                    [
+                        ("", {"document": name}, count)
+                        for name, count in sorted(self._documents_by_name.items())
+                    ],
+                ),
+                Metric(
+                    "bytes_sent_total",
+                    "counter",
+                    "Bytes of serialized documents sent to the Proxy.",
+                    single(self._bytes_sent),
+                ),
+                Metric(
+                    "checkpoints_sent_total",
+                    "counter",
+                    "Checkpoints sent to the Proxy.",
+                    single(self._counter),
+                ),
+                Metric(
+                    "blocked_total",
+                    "counter",
+                    "Sends blocked by backpressure.",
+                    single(self._blocked_total),
+                ),
+                Metric(
+                    "blocked_seconds_total",
+                    "counter",
+                    "Seconds sends were blocked by backpressure, during which "
+                    "the RunEngine could not proceed.",
+                    single(self._blocked_seconds),
+                ),
+                Metric("flush_total", "counter", "Calls to flush.", single(self._flush_total)),
+                Metric(
+                    "flush_seconds_total",
+                    "counter",
+                    "Seconds spent in flush.",
+                    single(self._flush_seconds),
+                ),
+                Metric(
+                    "handshake_seconds",
+                    "gauge",
+                    "Seconds the first document waited for every Consumer to "
+                    "confirm a checkpoint; 0 until they all have.",
+                    single(self._handshake_seconds),
+                ),
+            ]
 
     def close(self, linger=5.0):
-        """Stop, allowing ``linger`` seconds to send documents still queued."""
+        """Stop, allowing `linger` seconds to send documents still queued.
+
+        A send blocked by backpressure, or a `flush` waiting, gives up,
+        raising `RuntimeError` in its thread, rather than delaying this.
+        """
         if self._stopping.is_set():
             return
         self._stopping.set()
+        with self._condition:
+            self._condition.notify_all()  # Wake flush().
         self._thread.join()
         with self._push_lock:
             self._push.close(linger=int(linger * 1000))
         self._ack.close(linger=0)
         self._ctx.term()
 
+    def _header(self, seq):
+        header = {"uuid": self.uuid, "seq": seq}
+        propagate.inject(header)  # traceparent, if a span is active
+        return json.dumps(header).encode()
+
+    def _wait_for_consumers_locked(self, timeout):
+        if self._connected:
+            return
+        seconds = self._wait_locked(
+            "wait_for_consumers",
+            "to connect",
+            lambda: sorted(n for n in self.required if not self._confirmed[n]),
+            timeout,
+        )
+        with self._condition:
+            self._connected = True
+            self._handshake_seconds = seconds
+
+    def _too_far_behind_locked(self):
+        lags = self._lags_locked()
+        return sorted(n for n in self.required if lags[n] > self.max_lag)
+
+    def _wait_locked(self, span_name, description, behind, timeout):
+        """Send checkpoints until `behind()` returns no Consumer names.
+
+        `behind` is called with `_condition` held. Returns the seconds waited.
+        """
+        with self._condition:
+            names = behind()
+        if not names:
+            return 0.0
+        with tracer.start_as_current_span(f"bluesky_0mq_proxy2.{span_name}") as span:
+            start = time.monotonic()
+            next_warning = self.warn_after
+            while names:
+                span.set_attribute("bluesky_0mq_proxy2.consumers_behind", names)
+                elapsed = time.monotonic() - start
+                if timeout is not None and elapsed >= timeout:
+                    raise BlockedError(
+                        f"Waited {elapsed:.0f}s for Consumers {description}: {names}"
+                    )
+                if elapsed >= next_warning:
+                    logger.warning(
+                        "Waited %.0fs for Consumers %s: %s", elapsed, description, names
+                    )
+                    next_warning += self.warn_after
+                # A checkpoint reaches only the Consumers subscribed by then,
+                # and one that restarted needs a new one to confirm, so keep
+                # sending them.
+                self._checkpoint_locked()
+                with self._condition:
+                    self._condition.wait_for(lambda: not behind(), WAIT_INTERVAL)
+                    names = behind()
+            return time.monotonic() - start
+
+    def _checkpoint_locked(self, block=True):
+        with self._condition:
+            self._counter += 1
+            counter = self._counter
+            seq = self._seq
+            sent_at = self._last_checkpoint = time.monotonic()
+            self._sent[counter] = (sent_at, seq)
+            self._prune_sent_locked()
+        payload = json.dumps({"counter": counter}).encode()
+        frames = [b"checkpoint", self._header(seq), payload]
+        try:
+            if block:
+                self._send_locked(frames)
+            else:
+                self._push.send_multipart(frames, flags=zmq.NOBLOCK)
+        except BaseException as exc:
+            # Not sent, so not counted. Nothing else has taken a counter
+            # since: that needs the push lock, which this thread holds.
+            with self._condition:
+                del self._sent[counter]
+                self._counter -= 1
+                # Whoever confirmed the one before is up to date after all.
+                for name in self.consumers:
+                    if self._confirmed[name] >= self._counter:
+                        self._behind_since[name] = None
+            if block or not isinstance(exc, zmq.Again):
+                raise
+            # The queue is full, so the Producer is hardly idle.
+            return counter
+        with self._condition:
+            for name, since in self._behind_since.items():
+                if since is None and self._confirmed[name] < counter:
+                    self._behind_since[name] = sent_at
+        return counter
+
+    def _prune_sent_locked(self):
+        # Keep the checkpoints from the oldest one that a Consumer last
+        # confirmed: when it confirms the next ones, lags() needs their send
+        # times and loss accounting their seq. A Consumer that has never
+        # confirmed needs none of them.
+        floor = min((c for c in self._confirmed.values() if c), default=0)
+        while self._sent:
+            oldest = next(iter(self._sent))
+            if oldest >= floor and len(self._sent) <= MAX_CHECKPOINTS_KEPT:
+                break
+            del self._sent[oldest]
+
+    def _sent_locked(self, counter):
+        """Return (time sent, seq) of checkpoint `counter`.
+
+        If it was pruned, fall back to the oldest kept, which was sent later:
+        this underestimates lag and loss.
+        """
+        return self._sent.get(counter) or next(iter(self._sent.values()))
+
     def _send_locked(self, frames):
-        # Block until sent, as backpressure requires, but say so periodically.
-        waited = 0.0
+        if self._stopping.is_set():
+            raise RuntimeError("Producer closed while sending")
+        try:
+            self._push.send_multipart(frames, flags=zmq.NOBLOCK)
+        except zmq.Again:
+            pass
+        else:
+            return
+        # Blocked. Keep trying, as backpressure requires, but say so
+        # periodically, and give up on close() or after block_timeout. A span
+        # covers the time blocked.
+        start = time.monotonic()
+        try:
+            with tracer.start_as_current_span("bluesky_0mq_proxy2.blocked") as span:
+                self._retry_send(frames, span, start)
+        finally:
+            with self._condition:
+                self._blocked_total += 1
+                self._blocked_seconds += time.monotonic() - start
+
+    def _retry_send(self, frames, span, start):
+        next_warning = self.warn_after
         while True:
+            elapsed = time.monotonic() - start
+            # Only a required Consumer can be the cause of backpressure.
+            lags = {n: l for n, l in self.lags().items() if n in self.required}
+            span.set_attribute(
+                "bluesky_0mq_proxy2.consumers_behind", sorted(n for n, l in lags.items() if l)
+            )
+            if self._stopping.is_set():
+                raise RuntimeError("Producer closed while sending")
+            if self.block_timeout is not None and elapsed >= self.block_timeout:
+                raise BlockedError(
+                    f"Blocked sending to the Proxy for {elapsed:.0f}s; lags={lags}"
+                )
+            if elapsed >= next_warning:
+                logger.warning(
+                    "Blocked sending to the Proxy for %.0fs. Is the Proxy running? "
+                    "Are all Consumers keeping up? lags=%s",
+                    elapsed,
+                    lags,
+                )
+                next_warning += self.warn_after
+            wait = min(MAX_SEND_WAIT, next_warning - elapsed)
+            if self.block_timeout is not None:
+                wait = min(wait, self.block_timeout - elapsed)
+            self._push.sndtimeo = math.ceil(wait * 1000)
             try:
                 self._push.send_multipart(frames)
                 return
             except zmq.Again:
-                waited += self.warn_after
-                logger.warning(
-                    "Blocked sending to the Proxy for %.0fs. Is the Proxy running? "
-                    "Are all Consumers keeping up? lags=%s",
-                    waited,
-                    self.lags(),
-                )
+                pass
 
     def _receive_confirmations(self):
         while not self._stopping.is_set():
-            if not self._ack.poll(100):
-                continue
-            frames = self._ack.recv_multipart()
             try:
-                kind, payload, name = frames
-                checkpoint = json.loads(payload)
-                name = name.decode()
-                if kind != b"checkpoint":
-                    raise ValueError(f"unknown kind {kind!r}")
+                if self._ack.poll(100):
+                    self._handle_confirmation(self._ack.recv_multipart())
+                self._maybe_checkpoint_idle()
             except Exception:
-                logger.warning("Ignoring malformed confirmation %r", frames)
-                continue
-            if checkpoint.get("uuid") != self.uuid:
-                continue  # From before this Producer started.
-            if name not in self.consumers:
-                if name not in self._warned_unknown:
-                    self._warned_unknown.add(name)
-                    logger.warning("Ignoring confirmations from unknown Consumer %r", name)
-                continue
-            with self._condition:
-                self._confirmed[name] = max(self._confirmed[name], checkpoint["counter"])
-                self._condition.notify_all()
+                # Carry on: without this thread, flush() and lags() stall.
+                logger.exception("Error handling confirmations")
+
+    def _maybe_checkpoint_idle(self):
+        # Keep lags() current while no documents are flowing. A send in
+        # progress has the lock and checkpoints by itself.
+        if time.monotonic() - self._last_checkpoint < self.checkpoint_interval:
+            return
+        if not self._push_lock.acquire(blocking=False):
+            return
+        try:
+            self._checkpoint_locked(block=False)
+        finally:
+            self._push_lock.release()
+
+    def _handle_confirmation(self, frames):
+        try:
+            kind, payload = frames
+            if kind != b"checkpoint":
+                raise ValueError(f"unknown kind {kind!r}")
+            ack = json.loads(payload)
+            name = ack["consumer"]
+            instance = ack["instance"]
+            counter = int(ack["counter"])
+            before = int(ack["before"])
+            lost = int(ack["lost"])
+        except (ValueError, KeyError, TypeError):
+            logger.warning("Ignoring malformed confirmation %r", frames)
+            return
+        if ack.get("uuid") != self.uuid:
+            return  # From before this Producer started.
+        if name not in self.consumers:
+            if name not in self._warned_unknown:
+                self._warned_unknown.add(name)
+                logger.warning("Ignoring confirmations from unknown Consumer %r", name)
+            return
+        optional = name in self.optional
+        if bool(ack.get("optional")) != optional and name not in self._warned_role:
+            self._warned_role.add(name)
+            logger.warning(
+                "Consumer %r is %s here but was not started as such. An optional "
+                "Consumer on the Proxy's blocking socket can hold up the RunEngine; "
+                "a required one on the other socket can miss documents.",
+                name,
+                "optional" if optional else "required",
+            )
+        with self._condition:
+            if counter > self._counter:
+                logger.warning("Ignoring confirmation of unsent checkpoint %d", counter)
+                return
+            self._record_locked(name, instance, counter, before, lost)
+            self._condition.notify_all()
+
+    def _record_locked(self, name, instance, counter, before, lost):
+        if instance not in self._instance_lost:
+            # A new Consumer process. Documents sent after the checkpoint the
+            # previous one last confirmed, and before this one received
+            # anything, may have reached neither.
+            self._instance_lost[instance] = 0
+            missed = before - self._confirmed_seq[name]
+            if missed > 0:
+                what = "connected late" if self._instance[name] is None else "restarted"
+                self._record_loss_locked(
+                    name, missed, f"Consumer {name!r} {what} and may have missed {missed} documents"
+                )
+        elif instance != self._instance[name] and name not in self._warned_duplicate:
+            self._warned_duplicate.add(name)
+            logger.warning(
+                "Confirmations for Consumer %r alternate between two "
+                "instances. Are two Consumers using that name?",
+                name,
+            )
+        self._instance[name] = instance
+        reported = lost - self._instance_lost[instance]
+        if reported > 0:
+            self._instance_lost[instance] = lost
+            self._record_loss_locked(
+                name, reported, f"Consumer {name!r} reports {reported} documents missed or failed"
+            )
+        if counter > self._confirmed[name]:
+            self._confirmed[name] = counter
+            self._confirmed_seq[name] = self._sent_locked(counter)[1]
+            if counter >= self._counter:
+                self._behind_since[name] = None
+            else:
+                self._behind_since[name] = self._sent_locked(counter + 1)[0]
+
+    def _record_loss_locked(self, name, count, description):
+        self._lost[name] += count
+        self._lost_unreported[name] += count
+        # Expected of an optional Consumer; a fault for a required one.
+        level = logging.INFO if name in self.optional else logging.ERROR
+        logger.log(level, "%s. They are not replayed. losses=%s", description, dict(self._lost))

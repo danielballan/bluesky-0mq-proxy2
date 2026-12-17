@@ -1,6 +1,6 @@
 """Serialize documents to JSON.
 
-Adapted from ``tiled.utils.safe_json_dump`` in https://github.com/bluesky/tiled
+Adapted from `tiled.utils.safe_json_dump` in https://github.com/bluesky/tiled
 (BSD 3-Clause, Copyright (c) 2021, Brookhaven National Laboratory).
 """
 
@@ -12,7 +12,7 @@ import orjson
 
 
 def safe_json_dump(content):
-    """Serialize ``content`` to JSON, handling numpy, bytes and paths.
+    """Serialize `content` to JSON, handling numpy, bytes and paths.
 
     Numpy arrays and scalars are serialized natively by orjson. Arrays with
     dtypes orjson does not support fall back to (possibly nested) lists.

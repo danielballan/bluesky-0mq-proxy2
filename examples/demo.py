@@ -11,6 +11,10 @@ then run this script:
 
 The Consumer prints the documents. The script waits until the Consumer has
 received them all, prints the metrics Prometheus would scrape, and exits.
+
+With OTEL_EXPORTER_OTLP_ENDPOINT set (for both this script and the Consumer),
+the run is one trace: a span for the plan, the Producer's flush under it, and
+the Consumer's span for each document.
 """
 
 import logging
@@ -18,14 +22,18 @@ import urllib.request
 
 from bluesky import RunEngine
 from bluesky.plans import count
+from opentelemetry import trace
 from ophyd.sim import det
 
 from bluesky_0mq_proxy2.metrics import MetricsServer
 from bluesky_0mq_proxy2.producer import Producer
+from bluesky_0mq_proxy2.tracing import setup_from_env
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
+setup_from_env(service_name="bluesky-0mq-proxy2-demo")
+tracer = trace.get_tracer("demo")
 
 producer = Producer(
     "ipc:///tmp/bluesky-0mq-proxy2-in",
@@ -37,8 +45,9 @@ metrics = MetricsServer(producer)
 RE = RunEngine()
 RE.subscribe(producer)
 try:
-    (uid,) = RE(count([det], 5))
-    producer.flush(timeout=10)
+    with tracer.start_as_current_span("demo plan"):
+        (uid,) = RE(count([det], 5))
+        producer.flush(timeout=10)
     print(f"Run {uid} delivered. Lags: {producer.lags()}")
     # The script is brief, so scrape the endpoint once to show it.
     with urllib.request.urlopen(f"http://127.0.0.1:{metrics.port}/metrics") as response:

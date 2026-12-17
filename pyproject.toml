@@ -3,8 +3,16 @@ name = "bluesky-0mq-proxy2"
 version = "0.0.1"
 requires-python = ">=3.13"
 dependencies = [
+    "opentelemetry-api",
     "orjson",
     "pyzmq",
+]
+
+[project.optional-dependencies]
+# For `bluesky_0mq_proxy2.tracing.setup_from_env`, which exports traces.
+otel = [
+    "opentelemetry-exporter-otlp-proto-http",
+    "opentelemetry-sdk",
 ]
 
 [project.scripts]
@@ -16,6 +24,8 @@ dev = [
     "bluesky>=1.16.0",
     "numpy",
     "ophyd>=1.11.2",
+    "opentelemetry-exporter-otlp-proto-http",
+    "opentelemetry-sdk",
     "prometheus-client>=0.26.0",
     "pytest",
     "pytest-timeout",

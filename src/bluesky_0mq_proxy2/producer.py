@@ -289,9 +289,9 @@ class Producer:
         Parameters
         ----------
         timeout : float, optional
-            Seconds to wait for confirmations. By default, wait forever,
-            logging a warning every `warn_after` seconds. Sending the
-            checkpoint can itself block (backpressure) and is not covered.
+            Seconds to wait, for sending the checkpoint (which backpressure
+            can block) and for the confirmations together. By default, wait
+            forever, logging a warning every `warn_after` seconds.
         consumers : iterable of str, optional
             Names of the Consumers to wait for, a subset of those given to the
             Producer. By default, the required ones.
@@ -299,7 +299,9 @@ class Producer:
         Raises
         ------
         TimeoutError
-            If the Consumers did not all confirm within `timeout`.
+            If the Consumers did not all confirm within `timeout`. It is a
+            `BlockedError` if the checkpoint could not even be sent in that
+            time, or within `block_timeout`.
         RuntimeError
             If `close` is called while waiting.
         DataLossError
@@ -325,7 +327,15 @@ class Producer:
                 self._flush_seconds += time.monotonic() - start
 
     def _flush(self, names, timeout, start):
-        counter = self.checkpoint()
+        # The timeout covers taking the lock (another thread's send may be
+        # blocked while holding it) and sending the checkpoint too.
+        if not self._push_lock.acquire(timeout=-1 if timeout is None else timeout):
+            raise BlockedError(f"flush waited {timeout:.0f}s for another send, which is blocked")
+        try:
+            limit = None if timeout is None else max(timeout - (time.monotonic() - start), 0)
+            counter = self._checkpoint_locked(limit=limit)
+        finally:
+            self._push_lock.release()
         next_warning = self.warn_after
         with self._condition:
             while behind := sorted(n for n in names if self._confirmed[n] < counter):

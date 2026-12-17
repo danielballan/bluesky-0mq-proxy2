@@ -115,7 +115,8 @@ def test_blocks_until_ready(missing, start_proxy, spawn_consumer, make_producer,
     assert len(output.read_text().splitlines()) == 4
 
 
-def test_wait_for_consumers_times_out_while_send_is_blocked(start_proxy, make_producer):
+@pytest.mark.parametrize("method", ["wait_for_consumers", "flush"])
+def test_timeout_holds_while_send_is_blocked(method, start_proxy, make_producer):
     """The timeout holds once the checkpoints held for an absent Consumer fill the queues."""
 
     def blocked_sends():
@@ -134,8 +135,12 @@ def test_wait_for_consumers_times_out_while_send_is_blocked(start_proxy, make_pr
     producer.block_timeout = None  # The default: only `timeout` limits the wait.
     before = blocked_sends()
     start = time.monotonic()
-    with pytest.raises(BlockedError, match=r"to connect: \['a'\]"):
-        producer.wait_for_consumers(timeout=1)
+    if method == "wait_for_consumers":
+        with pytest.raises(BlockedError, match=r"to connect: \['a'\]"):
+            producer.wait_for_consumers(timeout=1)
+    else:
+        with pytest.raises(TimeoutError, match="Blocked sending"):
+            producer.flush(timeout=1)
     assert time.monotonic() - start < 3
     assert blocked_sends() > before  # The wait did end inside a blocked send.
 
@@ -272,6 +277,21 @@ def test_blocked_send_can_be_escaped(escape, kwargs, error, pipeline):
     assert not sender.is_alive()
     assert time.monotonic() - start < 5
     assert isinstance(sender.exception, error)
+    a.send_signal(signal.SIGCONT)
+
+
+def test_flush_times_out_behind_a_blocked_send(pipeline):
+    """flush from one thread, while a send in another is blocked, keeps to its timeout."""
+    p = pipeline(["a"], proxy_kwargs={"hwm": 10}, hwm=10)
+    a, _ = p.consumers["a"]
+    a.send_signal(signal.SIGSTOP)
+    sender = Runner(run, p.producer, 20_000)
+    sender.join(1)
+    assert sender.is_alive()  # Blocked, holding the Producer's send lock.
+    start = time.monotonic()
+    with pytest.raises(BlockedError, match="another send"):
+        p.producer.flush(timeout=1)
+    assert time.monotonic() - start < 3
     a.send_signal(signal.SIGCONT)
 
 
